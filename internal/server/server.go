@@ -19,6 +19,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mustafaberatdemirci/siphon/internal/fsx"
 	"github.com/mustafaberatdemirci/siphon/internal/queue"
 )
 
@@ -133,20 +135,24 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// maxActiveLimit is the highest value the web settings allow.
+const maxActiveLimit = 16
+
 // stateReply is GET /api/state: everything the page shows.
 type stateReply struct {
-	Version    string      `json:"version"`
-	Jobs       []queue.Job `json:"jobs"`
-	Paused     bool        `json:"paused"`
-	MaxActive  int         `json:"max_active"`
-	SpeedLimit int64       `json:"speed_limit"`
-	Adding     int         `json:"adding"`
-	Notices    []Notice    `json:"notices"`
+	Version        string      `json:"version"`
+	Jobs           []queue.Job `json:"jobs"`
+	Paused         bool        `json:"paused"`
+	MaxActive      int         `json:"max_active"`
+	MaxActiveLimit int         `json:"max_active_limit"`
+	SpeedLimit     int64       `json:"speed_limit"`
+	Adding         int         `json:"adding"`
+	Notices        []Notice    `json:"notices"`
 }
 
 func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	s.mu.Lock()
-	notices := append([]Notice(nil), s.notices...)
+	notices := append([]Notice{}, s.notices...)
 	adding := s.adding
 	s.mu.Unlock()
 	jobs := s.eng.Jobs()
@@ -155,7 +161,7 @@ func (s *Server) state(w http.ResponseWriter, _ *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, stateReply{
 		Version: s.version, Jobs: jobs, Paused: s.eng.Paused(),
-		MaxActive: s.eng.MaxActive(), SpeedLimit: s.eng.SpeedLimit(),
+		MaxActive: s.eng.MaxActive(), MaxActiveLimit: maxActiveLimit, SpeedLimit: s.eng.SpeedLimit(),
 		Adding: adding, Notices: notices,
 	})
 }
@@ -201,17 +207,28 @@ func (s *Server) add(w http.ResponseWriter, r *http.Request) {
 }
 
 // folder is where a request's links go: the output folder, or a folder
-// inside it. A path that would leave it is refused.
+// inside it. A path that would leave it is refused, by its name ("..", a
+// drive) or through a symbolic link or junction already in the output folder
+// that leads out of it.
 func (s *Server) folder(sub string) (string, error) {
 	sub = strings.TrimSpace(sub)
 	if sub == "" {
 		return s.outDir, nil
 	}
 	clean := filepath.FromSlash(sub)
+	outside := errors.New("the folder must be a folder inside the download folder")
 	if !filepath.IsLocal(clean) {
-		return "", errors.New("the folder must be a folder inside the download folder")
+		return "", outside
 	}
-	return filepath.Join(s.outDir, clean), nil
+	dir := filepath.Join(s.outDir, clean)
+	inside, err := fsx.Inside(s.outDir, dir)
+	if err != nil {
+		return "", fmt.Errorf("the folder can't be checked: %w", err)
+	}
+	if !inside {
+		return "", outside
+	}
+	return dir, nil
 }
 
 func (s *Server) addAll(links []string, dir string) {
@@ -294,18 +311,18 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "the request isn't JSON")
 		return
 	}
+	if req.MaxActive != nil && (*req.MaxActive < 1 || *req.MaxActive > maxActiveLimit) {
+		writeError(w, http.StatusBadRequest, "downloads at once must be 1 to "+strconv.Itoa(maxActiveLimit))
+		return
+	}
+	if req.SpeedLimit != nil && *req.SpeedLimit < 0 {
+		writeError(w, http.StatusBadRequest, "the speed limit can't be negative")
+		return
+	}
 	if req.MaxActive != nil {
-		if *req.MaxActive < 1 || *req.MaxActive > 16 {
-			writeError(w, http.StatusBadRequest, "downloads at once must be 1 to 16")
-			return
-		}
 		s.eng.SetMaxActive(*req.MaxActive)
 	}
 	if req.SpeedLimit != nil {
-		if *req.SpeedLimit < 0 {
-			writeError(w, http.StatusBadRequest, "the speed limit can't be negative")
-			return
-		}
 		s.eng.SetSpeedLimit(*req.SpeedLimit)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
