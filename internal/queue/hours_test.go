@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,10 +27,14 @@ func TestOffHoursHoldsAndReleases(t *testing.T) {
 	h.waitState(a, StateRunning, 5*time.Second)
 	// Running is said before the first byte comes. Stopped before any, a
 	// download rightly starts from the beginning again; wait until its
-	// first bytes and their state are on disk.
+	// first bytes and their state are on disk. The state file alone doesn't
+	// say so: it is written at offset 0 first, to say whose .part it is.
 	state := filepath.Join(h.out, "Album", "a.bin.part.state")
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(state); err == nil {
+		var st struct {
+			Offset int64 `json:"offset"`
+		}
+		if b, err := os.ReadFile(state); err == nil && json.Unmarshal(b, &st) == nil && st.Offset > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
