@@ -207,10 +207,8 @@ func Extract(ctx context.Context, first string, o Options) (string, error) {
 		// Not an error where the file system keeps no such modes (FAT).
 		_ = os.Chmod(tmp, 0o755)
 	}
-	dest := unused(filepath.Join(dir, name))
-	// Retried while Windows says another program has a file in it open: an
-	// antivirus scans what was just written (fsx).
-	if err := fsx.Rename(from, dest); err != nil {
+	dest, err := publish(ctx, from, dir, name, len(entries) > 1 || entries[0].IsDir())
+	if err != nil {
 		return "", err
 	}
 	markTree(dest, o.Source)
@@ -271,20 +269,29 @@ func untarInner(ctx context.Context, root string, limit int64) error {
 	return untar(ctx, aside, root, Tar, limit)
 }
 
-// unused is p, or p with " (2)", " (3)"... before its extension if p is taken.
-func unused(p string) string {
-	if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
-		return p
+// publish renames the staged result without replacing an existing path.
+// Concurrent extractions that choose the same name can still both finish.
+func publish(ctx context.Context, from, dir, name string, isDir bool) (string, error) {
+	ext := ""
+	if !isDir {
+		ext = filepath.Ext(name)
 	}
-	ext := filepath.Ext(p)
-	if fi, err := os.Stat(p); err == nil && fi.IsDir() {
-		ext = ""
-	}
-	stem := strings.TrimSuffix(p, ext)
-	for n := 2; ; n++ {
-		c := fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		if _, err := os.Lstat(c); errors.Is(err, fs.ErrNotExist) {
-			return c
+	stem := strings.TrimSuffix(name, ext)
+	for n := 1; ; n++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		candidate := name
+		if n > 1 {
+			candidate = dl.Component(fmt.Sprintf("%s (%d)%s", stem, n, ext))
+		}
+		dest := filepath.Join(dir, candidate)
+		err := fsx.RenameNoReplace(from, dest)
+		if err == nil {
+			return dest, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
 		}
 	}
 }
