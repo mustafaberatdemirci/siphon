@@ -84,6 +84,45 @@ func runServe(args []string) int {
 		log.errorf("download folder: %v", err)
 		return run.ExitUsage
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// One serve per data folder, decided before anything in it is read or
+	// written: two serves started at once each made a token and read and
+	// saved queue.json, and the second, once refused, had already done so.
+	// Links the browser integration hands over would go to the window,
+	// which has its own folder; Add here takes them should anything reach
+	// this one, once the queue is up.
+	var (
+		eng   *queue.Engine
+		srv   *server.Server
+		ready = make(chan struct{}) // closed once eng and srv are set
+	)
+	notice := func(s string) {
+		log.infof("%s", s)
+		if srv != nil {
+			srv.Notify(s)
+		}
+	}
+	release, running := instance.Claim(dataDir, instance.Handlers{Add: func(links []string) {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return
+		}
+		for _, l := range links {
+			if _, err := eng.Add(ctx, l, out); err != nil {
+				notice("Could not add " + l + ": " + err.Error())
+			}
+		}
+	}})
+	if running {
+		log.errorf("another siphon serve is using %s; give this one its own -data folder", dataDir)
+		return run.ExitUsage
+	}
+	defer release()
+
 	if token == "" {
 		token = os.Getenv("SIPHON_TOKEN")
 	}
@@ -94,17 +133,7 @@ func runServe(args []string) int {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	var srv *server.Server
-	notice := func(s string) {
-		log.infof("%s", s)
-		if srv != nil {
-			srv.Notify(s)
-		}
-	}
-	eng, err := queue.New(queue.Options{
+	eng, err = queue.New(queue.Options{
 		StatePath:    filepath.Join(dataDir, "queue.json"),
 		ConfigPath:   cfgPath,
 		MaxActive:    maxActive,
@@ -131,22 +160,7 @@ func runServe(args []string) int {
 		log.errorf("%v", err)
 		return run.ExitUsage
 	}
-
-	// One serve per data folder. Links the browser integration hands over
-	// would go to the window, which has its own folder; Add here takes them
-	// should anything reach this one.
-	release, running := instance.Claim(dataDir, instance.Handlers{Add: func(links []string) {
-		for _, l := range links {
-			if _, err := eng.Add(ctx, l, out); err != nil {
-				notice("Could not add " + l + ": " + err.Error())
-			}
-		}
-	}})
-	if running {
-		log.errorf("another siphon serve is using %s; give this one its own -data folder", dataDir)
-		return run.ExitUsage
-	}
-	defer release()
+	close(ready)
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
