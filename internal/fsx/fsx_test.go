@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,48 @@ func TestRenameMovesTheFile(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(b); string(got) != "x" {
 		t.Errorf("b holds %q", got)
+	}
+}
+
+func TestRenameNoReplaceKeepsAnOccupiedPath(t *testing.T) {
+	dir := filepath.Join(testutil.TempDir(t), strings.Repeat("a", 150), strings.Repeat("b", 150))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src, taken, vacant := filepath.Join(dir, "source"), filepath.Join(dir, "taken"), filepath.Join(dir, "vacant")
+	if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(taken, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameNoReplace(src, taken); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("rename over a file: %v, want os.ErrExist", err)
+	}
+	if got, err := os.ReadFile(taken); err != nil || string(got) != "old" {
+		t.Fatalf("existing file = %q, err = %v", got, err)
+	}
+	if err := RenameNoReplace(src, vacant); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(vacant); err != nil || string(got) != "new" {
+		t.Fatalf("published file = %q, err = %v", got, err)
+	}
+	if _, err := os.Lstat(src); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged file is still in place: %v", err)
+	}
+
+	fromDir, takenDir := filepath.Join(dir, "source-dir"), filepath.Join(dir, "taken-dir")
+	for _, path := range []string{fromDir, takenDir} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RenameNoReplace(fromDir, takenDir); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("rename over an empty directory: %v, want os.ErrExist", err)
+	}
+	if _, err := os.Stat(fromDir); err != nil {
+		t.Fatalf("staged directory was moved: %v", err)
 	}
 }
 

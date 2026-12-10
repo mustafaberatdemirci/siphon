@@ -1,4 +1,4 @@
-// Package fsx has file operations that hold up on Windows.
+// Package fsx provides robust file publication and advisory file locks.
 //
 // Windows refuses to rename over a file that another program has open, and
 // such programs come and go: an antivirus scanning a file it just saw
@@ -22,6 +22,18 @@ const retryFor = 2 * time.Second
 // program has the file open.
 func Rename(oldpath, newpath string) error {
 	return retry(func() error { return os.Rename(oldpath, newpath) })
+}
+
+// RenameNoReplace moves a file or directory to a vacant path, returning an
+// error matching os.ErrExist if the destination is occupied. The check and
+// rename are atomic on systems that support exclusive renames. Elsewhere
+// this function serializes the check and rename within the process.
+func RenameNoReplace(oldpath, newpath string) error {
+	err := retry(func() error { return renameNoReplace(oldpath, newpath) })
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
+	}
+	return nil
 }
 
 func retry(op func() error) error {
