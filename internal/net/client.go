@@ -25,9 +25,9 @@ import (
 // NewClient builds the client for transfer and API requests.
 //
 // Client.Timeout is DELIBERATELY not set: that field also covers reading the
-// body and would cut a multi-gigabyte download in the middle. Timeouts are
-// kept at the connection and response-header level; a hung server is caught,
-// a slow but working transfer is not cut.
+// body and would cut a multi-gigabyte download in the middle. The connection,
+// headers and each pending body read have their own timeouts, so a transfer
+// can keep going as long as the server is sending data.
 func NewClient() *http.Client {
 	c, _ := NewClientFor("", nil)
 	return c
@@ -50,23 +50,22 @@ func NewClientFor(proxy string, resolver *doh.Resolver) (*http.Client, error) {
 	if resolver != nil {
 		dial = doh.Dialer{Resolver: resolver, Dialer: dialer}.DialContext
 	}
-	return &http.Client{
-		Transport: &http.Transport{
-			Proxy:                 proxyFunc,
-			DialContext:           dial,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          64,
-			// A segmented download fetches chunk after chunk over the same
-			// connections; an idle pool smaller than the connections to a
-			// host (mega: up to 32) would close them between chunks and
-			// pay a new TLS handshake for every chunk.
-			MaxIdleConnsPerHost: 32,
-			IdleConnTimeout:     90 * time.Second,
-		},
-	}, nil
+	transport := &http.Transport{
+		Proxy:                 proxyFunc,
+		DialContext:           dial,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		// A segmented download fetches chunk after chunk over the same
+		// connections; an idle pool smaller than the connections to a
+		// host (mega: up to 32) would close them between chunks and
+		// pay a new TLS handshake for every chunk.
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	return &http.Client{Transport: &idleTransport{Transport: transport, readTimeout: time.Minute}}, nil
 }
 
 // ParseProxy reads a proxy setting: http://, https://, socks5:// or
@@ -380,8 +379,12 @@ func (p Policy) Do(ctx context.Context, op func(attempt int) error) error {
 		}
 		last = err
 
-		// Context cancellation is not retried; the user asked us to stop.
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// The parent context ends the operation. An individual HTTP request's
+		// timeout may also match DeadlineExceeded while the parent is live.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, context.Canceled) {
 			return err
 		}
 
