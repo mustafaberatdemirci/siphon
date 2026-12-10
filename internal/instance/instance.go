@@ -9,13 +9,15 @@
 //
 // The same channel takes links: the browser integration (siphon's native
 // messaging host) and a launch with links as arguments hand them to the
-// running window, which opens the Add dialog with them. Adding needs a key
+// running window. Draft links open the Add dialog. A captured browser
+// download gets a reply only after it is saved to the queue. Adding needs a key
 // the instance writes into instance.port, readable by the user only:
 // finding the port isn't enough to queue anything.
 package instance
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -27,27 +29,41 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	fileName    = "instance.port"
-	showRequest = "siphon-show"
-	addRequest  = "siphon-add"
-	reply       = "siphon-ok"
+	fileName       = "instance.port"
+	showRequest    = "siphon-show"
+	addRequest     = "siphon-add"
+	captureRequest = "siphon-capture"
+	reply          = "siphon-ok"
+	capturedReply  = "siphon-captured"
+	// Why a capture wasn't saved, on one line, so the browser can say so.
+	captureErrorReply = "siphon-capture-error"
+
+	// Time to approve and save; the client gives the final response time to arrive.
+	captureTimeout = 90 * time.Second
 
 	// Bounds of an add request: plenty for a page full of links.
 	maxLinks    = 10000
 	maxLinkSize = 64 << 10
+
+	// The longest reason a capture error reply carries.
+	maxReasonSize = 500
 )
 
 // ErrNotRunning says no Siphon window answered.
 var ErrNotRunning = errors.New("Siphon isn't running")
 
-// Handlers are what the running instance does when asked. Both are called
-// from the listener's goroutine; nil ones are skipped.
+// Handlers are what the running instance does when asked. They are called
+// from connection goroutines. Capture returns the number of jobs saved to
+// the queue, or an error if the browser should keep the download.
 type Handlers struct {
-	Show func()
-	Add  func(links []string)
+	Show    func()
+	Add     func(links []string)
+	Capture func(ctx context.Context, link string) (int, error)
 }
 
 // lockName is the file whose lock says which process is the instance.
@@ -164,7 +180,60 @@ func serve(c net.Conn, token string, h Handlers) {
 		if h.Add != nil && len(links) > 0 {
 			h.Add(links)
 		}
+	case strings.HasPrefix(first, captureRequest+" "):
+		given := strings.TrimPrefix(first, captureRequest+" ")
+		if h.Capture == nil || subtle.ConstantTimeCompare([]byte(given), []byte(token)) != 1 {
+			return
+		}
+		link, err := readLine(r)
+		if err != nil || link == "" {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), captureTimeout)
+		defer cancel()
+		_ = c.SetDeadline(time.Now().Add(captureTimeout + 5*time.Second))
+		go func() {
+			// The client writes nothing more. Close the confirmation if it goes away.
+			_, _ = r.ReadByte()
+			cancel()
+		}()
+		n, err := h.Capture(ctx, link)
+		if err == nil && n > 0 {
+			_, _ = fmt.Fprintf(c, "%s %d\n", capturedReply, n)
+			return
+		}
+		_, _ = fmt.Fprintf(c, "%s %s\n", captureErrorReply, captureReason(err))
 	}
+}
+
+// captureReason is why a capture wasn't saved, as the browser shows it: one
+// line of at most maxReasonSize bytes.
+func captureReason(err error) string {
+	var reason string
+	switch {
+	case err == nil:
+		reason = "Siphon saved nothing from this link"
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "the download wasn't confirmed in Siphon in time"
+	case errors.Is(err, context.Canceled):
+		reason = "Siphon closed before saving the download"
+	default:
+		reason = err.Error()
+	}
+	reason = strings.Join(strings.FieldsFunc(reason, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}), " ")
+	if len(reason) > maxReasonSize {
+		cut := maxReasonSize
+		for cut > 0 && !utf8.RuneStart(reason[cut]) {
+			cut--
+		}
+		reason = reason[:cut] + "…"
+	}
+	if reason == "" {
+		reason = "Siphon didn't save the download"
+	}
+	return reason
 }
 
 // readLine reads one line of at most maxLinkSize bytes, without its ending.
@@ -237,6 +306,45 @@ func Add(dir string, links []string) error {
 		return ErrNotRunning
 	}
 	return nil
+}
+
+// Capture asks the running instance to approve and save a browser download.
+// A draft Add acknowledgement cannot complete this handoff.
+func Capture(dir, link string) (int, error) {
+	link = strings.TrimSpace(link)
+	if link == "" || len(link) > maxLinkSize || strings.ContainsAny(link, "\r\n") {
+		return 0, errors.New("invalid browser download link")
+	}
+	port, token, err := readFile(filepath.Join(dir, fileName))
+	if err != nil {
+		return 0, ErrNotRunning
+	}
+	c, err := net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second)
+	if err != nil {
+		return 0, ErrNotRunning
+	}
+	defer c.Close()
+	if token == "" {
+		return 0, errors.New("this Siphon instance doesn't support browser download capture")
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(c, "%s %s\n%s\n", captureRequest, token, link); err != nil {
+		return 0, fmt.Errorf("could not send the browser download to Siphon: %w", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(captureTimeout + 5*time.Second))
+	line, err := readLine(bufio.NewReader(c))
+	if err != nil {
+		return 0, errors.New("Siphon didn't confirm that it saved the download")
+	}
+	if reason, ok := strings.CutPrefix(line, captureErrorReply+" "); ok && reason != "" {
+		return 0, errors.New(reason)
+	}
+	count, ok := strings.CutPrefix(line, capturedReply+" ")
+	n, err := strconv.Atoi(count)
+	if !ok || err != nil || n <= 0 {
+		return 0, errors.New("Siphon didn't confirm that it saved the download")
+	}
+	return n, nil
 }
 
 // ask sends msg to the port and reports whether Siphon replied.

@@ -138,8 +138,11 @@ func (vm *viewModel) Replace(jobs []queue.Job) {
 	vm.order = vm.order[:0]
 	for _, j := range jobs {
 		seen[j.ID] = true
-		vm.order = append(vm.order, j.ID)
-		if old, ok := vm.jobs[j.ID]; ok && old.State == queue.StateRunning && j.State == queue.StateRunning {
+		old, known := vm.jobs[j.ID]
+		if known {
+			vm.order = append(vm.order, j.ID) // apply adds IDs it hasn't seen yet
+		}
+		if known && old.State == queue.StateRunning && j.State == queue.StateRunning {
 			// Keep the speed measurement; only refresh the data.
 			vm.jobs[j.ID] = j
 			continue

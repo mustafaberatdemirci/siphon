@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -9,10 +12,98 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/mustafaberatdemirci/siphon/internal/browser"
 )
+
+// newCaptureDialog makes the question a browser download asks; tests answer
+// it.
+var newCaptureDialog = dialog.NewCustomConfirm
+
+// errCaptureCanceled is the user's no to a browser download; the browser
+// says it and resumes the download.
+var errCaptureCanceled = errors.New("canceled in Siphon")
+
+// captureDownload asks before taking a paused browser download. The native
+// host gets a count only after the queue's durable add has succeeded.
+//
+// The question is asked over any dialog already open: the clipboard watch
+// opens the Add dialog by itself, and refusing then turned the download
+// down before the user saw anything.
+func (q *queueTab) captureDownload(ctx context.Context, link string) (int, error) {
+	destination := make(chan string, 1)
+	q.do(func() {
+		if ctx.Err() != nil {
+			destination <- ""
+			return
+		}
+		address := widget.NewLabel(link)
+		address.Wrapping = fyne.TextWrapBreak
+		folder := widget.NewEntry()
+		folder.SetText(q.defaultDir())
+		var picker *dialog.FileDialog
+		browse := widget.NewButtonWithIcon("", theme.FolderOpenIcon(), func() {
+			picker = q.pickFolder(folder)
+			picker.SetOnClosed(func() { picker = nil })
+		})
+		content := container.NewBorder(nil,
+			container.NewBorder(nil, nil, widget.NewLabel(T("Save to")), browse, folder),
+			nil, nil, address)
+		closed := false
+		d := newCaptureDialog(T("Add links"), T("Add"), T("Cancel"), content, func(ok bool) {
+			closed = true
+			if ok {
+				destination <- normalizeDir(folder.Text)
+			} else {
+				destination <- ""
+			}
+		}, q.win)
+		stop := context.AfterFunc(ctx, func() {
+			q.do(func() {
+				if !closed {
+					if picker != nil {
+						picker.Hide()
+					}
+					d.Hide()
+				}
+			})
+		})
+		d.SetOnClosed(func() { stop() })
+		d.Resize(fyne.NewSize(640, 0))
+		d.Show()
+		q.win.Show()
+		q.win.RequestFocus()
+	})
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case dir := <-destination:
+		if dir == "" {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			return 0, errCaptureCanceled
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			q.vm.Notify(addSummary(0, []string{firstLine(err.Error())}))
+			return 0, fmt.Errorf("could not open the download folder: %w", err)
+		}
+		q.vm.Notify(Tf("Resolving links: %d...", 1))
+		n, err := q.eng.AddDurable(ctx, link, dir)
+		if err != nil {
+			q.vm.Notify(addSummary(0, []string{firstLine(err.Error())}))
+			return 0, err
+		}
+		q.vm.Notify(addSummary(n, nil))
+		return n, nil
+	}
+}
 
 // The browser integration in Settings: the browsers start Siphon's command
 // line program as the extension's native messaging host, so it must be

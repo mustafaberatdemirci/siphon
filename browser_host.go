@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,13 +22,22 @@ const maxBrowserLinks = 2000
 // runBrowserHost is the native messaging host the Siphon extension talks to:
 // the browser starts this program, writes requests on its stdin and reads
 // the answers on its stdout, so nothing else may be printed there. Links go
-// to the running Siphon window (started if needed), which opens its Add
-// dialog with them; nothing is queued without the user pressing Add.
+// to the running Siphon window (started if needed). Browser downloads wait
+// for the user's approval and a saved queue entry before they are acknowledged.
 func runBrowserHost() int {
 	dir := run.StateDir()
 	var rs []site.Resolver // built when a page's links first need sorting
 	h := hostHandler{
 		forward: func(links []string) error { return forwardLinks(dir, links) },
+		capture: func(link string) (int, error) {
+			var n int
+			err := forwardToGUI(func() error {
+				var err error
+				n, err = instance.Capture(dir, link)
+				return err
+			})
+			return n, err
+		},
 		recognized: func(u string) bool {
 			if rs == nil {
 				_, r, err := run.Setup(run.Events{}, "", nil, nil, nil)
@@ -48,6 +58,7 @@ func runBrowserHost() int {
 
 type hostHandler struct {
 	forward    func(links []string) error
+	capture    func(link string) (int, error)
 	recognized func(u string) bool
 }
 
@@ -55,6 +66,23 @@ func (h hostHandler) handle(req browser.Request) browser.Response {
 	switch req.Type {
 	case "ping":
 		return browser.Response{OK: true, Version: version}
+	case "capture":
+		if len(req.Links) != 1 || req.Page {
+			return browser.Response{Error: "capture needs one browser download link"}
+		}
+		link := strings.TrimSpace(req.Links[0])
+		u, err := url.Parse(link)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return browser.Response{Error: "capture needs an HTTP or HTTPS download link"}
+		}
+		n, err := h.capture(link)
+		if err != nil {
+			return browser.Response{Error: err.Error()}
+		}
+		if n <= 0 {
+			return browser.Response{Error: "Siphon didn't confirm that it saved the download"}
+		}
+		return browser.Response{OK: true, Saved: n}
 	case "add":
 		links := cleanLinks(req.Links)
 		if req.Page {
@@ -105,7 +133,11 @@ var startWait = 20 * time.Second
 // forwardLinks hands links to the running Siphon window, starting it first
 // if none is running.
 func forwardLinks(dir string, links []string) error {
-	err := instance.Add(dir, links)
+	return forwardToGUI(func() error { return instance.Add(dir, links) })
+}
+
+func forwardToGUI(forward func() error) error {
+	err := forward()
 	if !errors.Is(err, instance.ErrNotRunning) {
 		return err
 	}
@@ -117,8 +149,8 @@ func forwardLinks(dir string, links []string) error {
 		return fmt.Errorf("could not start Siphon: %w", err)
 	}
 	for deadline := time.Now().Add(startWait); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-		if err := instance.Add(dir, links); err == nil {
-			return nil
+		if err := forward(); !errors.Is(err, instance.ErrNotRunning) {
+			return err
 		}
 	}
 	return errors.New("Siphon was started but didn't take the links in time")
