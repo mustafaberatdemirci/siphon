@@ -327,6 +327,56 @@ func TestOnQuotaCommandThenRetriesSameURL(t *testing.T) {
 	if res.quota {
 		t.Error("the last round ended in quota again")
 	}
+	if sum.Failed != 0 || sum.ExitCode() != ExitOK {
+		t.Errorf("recovered run: %d failed, exit code %d", sum.Failed, sum.ExitCode())
+	}
+}
+
+type replayQuotaResolver struct {
+	quotaResolver
+	retry *fakeResolver
+	runs  int
+}
+
+func (r *replayQuotaResolver) Resolve(ctx context.Context, url string, yield func(site.Item) error) ([]site.ItemError, error) {
+	r.runs++
+	if r.runs == 1 {
+		return r.quotaResolver.Resolve(ctx, url, yield)
+	}
+	return r.retry.Resolve(ctx, url, yield)
+}
+
+func TestOnQuotaRetainsUnrecoveredFailures(t *testing.T) {
+	marker := filepath.Join(tempDir(t), "quota-open.txt")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/f/0":
+			http.NotFound(w, r)
+		case "/f/1":
+			http.Error(w, "Bandwidth Limit Exceeded", 509)
+		default:
+			_, _ = w.Write([]byte("data"))
+		}
+	}))
+	defer srv.Close()
+
+	items := fakeItems(srv.URL, 3)
+	// The retry listing omits the quota-blocked item. It also retries an
+	// unrelated failure and manages to download a third item.
+	resolver := &replayQuotaResolver{
+		quotaResolver: quotaResolver{fakeResolver{items: items[:2]}},
+		retry:         &fakeResolver{items: []site.Item{items[0], items[2]}},
+	}
+	rc := newRunCtx(t, tempDir(t), resolver, Events{})
+	rc.inFlight = 1
+	rc.opt.OnQuota = `echo switched> "` + marker + `"`
+	rc.opt.QuotaRetryDelay = time.Millisecond
+
+	var sum Summary
+	res := runURL(context.Background(), rc, &sum)
+	if res.halted || resolver.runs != 2 || sum.Done != 1 || sum.Failed != 2 || sum.ExitCode() != ExitPartial {
+		t.Fatalf("only two items should remain failed after the retry: rounds=%d, halted=%v, summary=%+v", resolver.runs, res.halted, sum)
+	}
 }
 
 // Every queued item MUST close with Done, Failed or Skipped; otherwise the

@@ -43,6 +43,12 @@ type Entry struct {
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
 	TS     string `json:"ts"`
+
+	// ModTime is the file's modification time (Unix nanoseconds) when it was
+	// recorded. A file with the same size and time is taken as unchanged
+	// without reading it again: hashing every recorded file on every run
+	// meant rereading whole libraries. 0 in entries from before it existed.
+	ModTime int64 `json:"mtime_ns,omitempty"`
 }
 
 // Key produces an item's ledger key.

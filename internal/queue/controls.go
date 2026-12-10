@@ -4,10 +4,11 @@ package queue
 // the settings that apply to the whole queue.
 
 import (
-	"os"
+	"fmt"
 	"sort"
 	"time"
 
+	"github.com/mustafaberatdemirci/siphon/internal/dl"
 	"github.com/mustafaberatdemirci/siphon/internal/site"
 )
 
@@ -25,10 +26,7 @@ func (e *Engine) Pause(id string) {
 	var snap *Job
 	switch j.State {
 	case StateRunning:
-		e.pauseWant[id] = true
-		if cancel := e.active[id]; cancel != nil {
-			cancel()
-		}
+		e.pauseRunning(id)
 		// The state will be moved to Paused when the running goroutine ends.
 	case StateQueued:
 		j.State = StatePaused
@@ -42,17 +40,35 @@ func (e *Engine) Pause(id string) {
 	}
 }
 
-// Resume puts a paused, failed or stopped job back in the queue.
+// pauseRunning requests cancellation while holding e.mu.
+func (e *Engine) pauseRunning(id string) {
+	if cancel := e.active[id]; cancel != nil {
+		e.pauseWant[id] = true
+		cancel()
+	}
+}
+
+// Resume queues a resumable job, including one whose pause is still settling.
 func (e *Engine) Resume(id string) {
 	e.mu.Lock()
 	j, ok := e.byID[id]
-	if !ok || !j.State.Resumable() {
+	if !ok {
 		e.mu.Unlock()
 		return
 	}
-	j.State = StateQueued
-	j.Error = ""
-	j.RetryAt = time.Time{}
+	pausing := j.State == StateRunning && e.pauseWant[id]
+	switch {
+	case pausing:
+		// The canceled run still owns its slot. It will requeue the job once it exits.
+		delete(e.pauseWant, id)
+	case j.State.Resumable():
+		j.State = StateQueued
+		j.Error = ""
+		j.RetryAt = time.Time{}
+	default:
+		e.mu.Unlock()
+		return
+	}
 	// The user explicitly said "resume". Lift the site's captcha hold;
 	// otherwise the job shows "queued" but never starts and the user thinks
 	// it is "blocked" (measured: exactly this happened after switching VPN
@@ -64,8 +80,10 @@ func (e *Engine) Resume(id string) {
 	e.clearBusy(j.Site)
 	snap := *j
 	e.mu.Unlock()
-	e.changed(snap)
-	e.scheduleSave()
+	if !pausing {
+		e.changed(snap)
+		e.scheduleSave()
+	}
 	e.kick()
 }
 
@@ -109,22 +127,23 @@ func (e *Engine) Remove(id string, deleteFiles bool) {
 			break
 		}
 	}
-	path := j.Path
-	finished := j.State.Finished()
+	removed := *j
 	e.mu.Unlock()
 
-	if !running && deleteFiles && path != "" && !finished {
-		wipePartial(path)
+	if !running && deleteFiles && removed.Path != "" && !removed.State.Finished() {
+		e.wipePartial(removed)
 	}
 	e.scheduleSave()
 	e.kick()
 }
 
-// wipePartial deletes the partial file and its state; it doesn't touch a completed file.
-func wipePartial(path string) {
-	_ = os.Remove(path + ".part")
-	_ = os.Remove(path + ".part.state")
-	_ = os.Remove(path + ".part.stmp")
+// A different Siphon instance can be using the file by the time this job is
+// removed. Only discard partial files while holding the same lock as a transfer.
+func (e *Engine) wipePartial(j Job) {
+	it := site.Item{SourcePage: j.SourcePage, Dir: j.Dir, Filename: j.Filename, LedgerName: j.Name}
+	if err := dl.DiscardPartial(j.Path, it); err != nil {
+		e.notice(fmt.Sprintf("Could not remove partial download %s: %v", j.Filename, err))
+	}
 }
 
 // CancelAll takes every unfinished job out of the queue: running ones are
@@ -139,7 +158,7 @@ func wipePartial(path string) {
 // for that site from starting. The user's own "Pause all" is kept.
 func (e *Engine) CancelAll(deleteFiles bool) int {
 	e.mu.Lock()
-	var wipe []string
+	var wipe []Job
 	kept := make([]*Job, 0, len(e.jobs))
 	n := 0
 	for _, j := range e.jobs {
@@ -153,7 +172,7 @@ func (e *Engine) CancelAll(deleteFiles bool) int {
 			e.wipeWant[j.ID] = deleteFiles
 			cancel()
 		} else if deleteFiles && j.Path != "" {
-			wipe = append(wipe, j.Path)
+			wipe = append(wipe, *j)
 		}
 		delete(e.byID, j.ID)
 		delete(e.items, j.ID)
@@ -169,8 +188,8 @@ func (e *Engine) CancelAll(deleteFiles bool) int {
 	e.busyFails = map[string]int{}
 	e.mu.Unlock()
 
-	for _, p := range wipe {
-		wipePartial(p)
+	for _, j := range wipe {
+		e.wipePartial(j)
 	}
 	if n > 0 {
 		e.scheduleSave()
@@ -183,14 +202,12 @@ func (e *Engine) CancelAll(deleteFiles bool) int {
 func (e *Engine) PauseAll() {
 	e.mu.Lock()
 	e.pausedAll = true
-	ids := make([]string, 0, len(e.active))
 	for id := range e.active {
-		ids = append(ids, id)
+		if j := e.byID[id]; j != nil && j.State == StateRunning {
+			e.pauseRunning(id)
+		}
 	}
 	e.mu.Unlock()
-	for _, id := range ids {
-		e.Pause(id)
-	}
 }
 
 // ResumeAll puts every paused job back in the queue, lifts the captcha holds
@@ -201,7 +218,10 @@ func (e *Engine) ResumeAll() {
 	e.captchaHold = map[string]bool{}
 	var snaps []Job
 	for _, j := range e.jobs {
-		if j.State == StatePaused || j.State == StateWaiting {
+		switch j.State {
+		case StateRunning:
+			delete(e.pauseWant, j.ID)
+		case StatePaused, StateWaiting:
 			j.State = StateQueued
 			j.RetryAt = time.Time{}
 			j.Error = ""

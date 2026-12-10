@@ -49,6 +49,10 @@ func TestDownloadIsMarkedAsFromTheInternet(t *testing.T) {
 		t.Fatal(err)
 	}
 	it.Filename, it.SourcePage = "own.bin", "https://example.test/own"
+	it.SHA256, err = hashFile(context.Background(), own, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Download(context.Background(), out, it); err != nil {
 		t.Fatal(err)
 	}

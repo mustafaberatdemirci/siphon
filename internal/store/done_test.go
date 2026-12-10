@@ -382,3 +382,46 @@ func TestOpenFailsOnUnusableRoot(t *testing.T) {
 		t.Fatal("Open succeeded on a file path")
 	}
 }
+
+// The file's modification time is kept across a reopen, and an entry without
+// one (recorded before it existed) still reads, with 0.
+func TestModTimeRoundTrip(t *testing.T) {
+	dir := testutil.TempDir(t)
+	l, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Add(Entry{SourcePage: "https://s/1", Filename: "new.bin", Path: "new.bin", Size: 1, ModTime: 1234567890123456789}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Add(Entry{SourcePage: "https://s/2", Filename: "zero.bin", Path: "zero.bin", Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"mtime_ns":1234567890123456789`) || strings.Contains(lines[1], "mtime_ns") {
+		t.Errorf("ledger lines: %q", lines)
+	}
+	old := `{"source_page":"https://s/3","dir":"","filename":"old.bin","path":"old.bin","size":1,"sha256":"","ts":"2026-01-01T00:00:00Z"}` + "\n"
+	f, err := os.OpenFile(filepath.Join(dir, FileName), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(old)
+	f.Close()
+	l, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if e, ok := l.Lookup("", "https://s/1", "new.bin"); !ok || e.ModTime != 1234567890123456789 {
+		t.Errorf("new entry: %+v", e)
+	}
+	if e, ok := l.Lookup("", "https://s/3", "old.bin"); !ok || e.ModTime != 0 {
+		t.Errorf("old entry: %+v", e)
+	}
+}

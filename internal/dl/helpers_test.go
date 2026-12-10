@@ -18,5 +18,12 @@ func tempDir(t *testing.T) string {
 // (testutil.OwnEntries says why).
 func ownEntries(t *testing.T, dir string) []os.DirEntry {
 	t.Helper()
-	return testutil.OwnEntries(t, dir)
+	entries := testutil.OwnEntries(t, dir)
+	result := entries[:0]
+	for _, entry := range entries {
+		if entry.Name() != LockDirName {
+			result = append(result, entry)
+		}
+	}
+	return result
 }

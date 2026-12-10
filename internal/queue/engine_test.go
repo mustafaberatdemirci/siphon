@@ -583,6 +583,48 @@ func TestPauseThenResumeContinuesFromPart(t *testing.T) {
 	}
 }
 
+func TestResumeBeforePauseFinishes(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		name := "single job"
+		if bulk {
+			name = "all jobs"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newFakeSite(t, "a.bin")
+			h := newHarness(t, f, "", 1)
+			if _, err := h.e.Add(context.Background(), "file://a.bin", h.out); err != nil {
+				t.Fatal(err)
+			}
+			forgetItems(h.e)
+			r := h.e.resolvers[0].(*fakeResolver)
+			entered, release := r.holdNextResolveOne(t)
+			h.start()
+			defer h.stop()
+			defer release()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the job never entered re-resolution")
+			}
+
+			id := jobByName(h.e, "a.bin").ID
+			if bulk {
+				h.e.PauseAll()
+				h.e.ResumeAll()
+			} else {
+				h.e.Pause(id)
+				h.e.Resume(id)
+			}
+			release()
+
+			h.waitState(id, StateDone, 5*time.Second)
+			if h.sawState(id, StatePaused) {
+				t.Fatal("the canceled run left the resumed job paused")
+			}
+		})
+	}
+}
+
 // Pausing a queued (not yet started) job must skip it; the others must flow.
 func TestPauseQueuedJobIsSkippedByDispatcher(t *testing.T) {
 	f := newFakeSite(t, "a.bin", "b.bin")

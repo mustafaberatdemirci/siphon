@@ -206,11 +206,12 @@ func (d *Downloader) segmented(ctx context.Context, final, part, statePath strin
 	if len(st.Segments) > 0 {
 		fi, err := os.Stat(part)
 		switch {
-		case err != nil, fi.Size() != st.TotalSize, !d.versionSafe(st.Validator, st.ValidatorType), !st.sameVersion(it):
+		case err != nil, fi.Size() != st.TotalSize, !d.versionSafe(st.Validator, st.ValidatorType), !st.sameItem(it), !st.sameVersion(it):
 			// File missing, size doesn't match or no way to tell versions apart: from scratch.
 			d.logf("segmented state unusable, downloading from scratch")
 			st = freshState()
 		default:
+			st.ItemKey = itemKey(it)
 			resuming = true
 		}
 	} else if st.Offset > 0 {
@@ -397,11 +398,17 @@ func (d *Downloader) segmentedOnce(ctx context.Context, final, part, statePath s
 		if size < min {
 			return Result{}, errNoRangeSupport
 		}
-		*st = freshState()
+		*st = stateFor(it)
 		st.TotalSize, st.ItemSize = size, it.Size
 		st.Validator, st.ValidatorType = validator, vtype
 		st.Segments = planChunks(size, chunkSizeFor(size, want, d.ChunkSize))
 
+		if err := resetPartial(part, statePath); err != nil {
+			return Result{}, err
+		}
+		if err := saveState(statePath, *st, nil); err != nil {
+			return Result{}, err
+		}
 		f, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
 			return Result{}, err
@@ -410,8 +417,9 @@ func (d *Downloader) segmentedOnce(ctx context.Context, final, part, statePath s
 			f.Close()
 			return Result{}, err
 		}
-		f.Close()
-		saveState(statePath, *st, nil)
+		if err := f.Close(); err != nil {
+			return Result{}, err
+		}
 	}
 
 	f, err := os.OpenFile(part, os.O_WRONLY, 0o644)
@@ -427,8 +435,7 @@ func (d *Downloader) segmentedOnce(ctx context.Context, final, part, statePath s
 	)
 	closeF := func() {
 		closeOnce.Do(func() {
-			closeSync = syncFile(f)
-			_ = f.Close()
+			closeSync = errors.Join(syncFile(f), f.Close())
 			closed = true
 		})
 	}
@@ -523,7 +530,9 @@ func (d *Downloader) segmentedOnce(ctx context.Context, final, part, statePath s
 		}
 		if doSave {
 			if syncData() == nil {
-				saveState(statePath, snap, nil)
+				if err := saveState(statePath, snap, nil); err != nil {
+					d.logf("could not save partial download: %v", err)
+				}
 			}
 			saving.Unlock()
 		}
@@ -594,12 +603,16 @@ func (d *Downloader) segmentedOnce(ctx context.Context, final, part, statePath s
 		// The server changed the file: the old segments belong to another
 		// version. If the state isn't deleted the next attempt gets the same
 		// 200 with the same If-Range and spins until the budget runs out.
-		_ = os.Remove(part)
-		_ = os.Remove(statePath)
+		if err := resetPartial(part, statePath); err != nil {
+			return Result{}, err
+		}
 		return Result{}, Retryable(gerr)
 	}
 	if gerr != nil {
 		return Result{}, gerr
+	}
+	if closeSync != nil {
+		return Result{}, fmt.Errorf("sync partial download: %w", closeSync)
 	}
 	if got := doneBytes(); got != total {
 		return Result{}, Retryable(fmt.Errorf("%w: %d/%d bytes (%s)", ErrIncomplete, got, total, filepath.Base(final)))
@@ -621,19 +634,15 @@ func (d *Downloader) segmentedOnce(ctx context.Context, final, part, statePath s
 	}
 	if verifier != nil {
 		if verr := verifier.Verify(); verr != nil {
-			_ = os.Remove(part)
-			_ = os.Remove(statePath)
-			return Result{}, fmt.Errorf("%w: %v (%s) — .part deleted, can be retried",
-				ErrIntegrity, verr, filepath.Base(final))
+			cause := fmt.Errorf("%w: %v (%s)", ErrIntegrity, verr, filepath.Base(final))
+			return Result{}, clearCorruptPartial(part, statePath, cause)
 		}
 	}
 	if it.SHA256 != "" && !strings.EqualFold(sum, it.SHA256) {
-		_ = os.Remove(part)
-		_ = os.Remove(statePath)
-		return Result{}, fmt.Errorf("%w: expected %s, computed %s (%s) — .part deleted, can be retried",
-			ErrSHA256Mismatch, it.SHA256, sum, filepath.Base(final))
+		cause := fmt.Errorf("%w: expected %s, computed %s (%s)", ErrSHA256Mismatch, it.SHA256, sum, filepath.Base(final))
+		return Result{}, clearCorruptPartial(part, statePath, cause)
 	}
-	if err := fsx.Rename(part, final); err != nil {
+	if err := fsx.RenameNoReplace(part, final); err != nil {
 		return Result{}, fmt.Errorf("rename: %w", err)
 	}
 	_ = os.Remove(statePath)
@@ -668,39 +677,6 @@ func (d *Downloader) firstByte(ctx context.Context, target string, it site.Item)
 	return resp, body, nil
 }
 
-// remoteSize asks the server how big the file is, with its first byte; -1
-// when the answer doesn't say.
-func (d *Downloader) remoteSize(ctx context.Context, it site.Item) (int64, error) {
-	target := it.URL
-	if d.PrepareURL != nil {
-		prepared, perr := d.PrepareURL(ctx, target)
-		if perr != nil {
-			return 0, Retryable(perr)
-		}
-		target = prepared
-	}
-	resp, body, err := d.firstByte(ctx, target, it)
-	if err != nil {
-		return 0, err
-	}
-	switch resp.StatusCode {
-	case http.StatusPartialContent:
-		if _, total, perr := parseContentRange(resp.Header.Get("Content-Range")); perr == nil && total > 0 {
-			return total, nil
-		}
-		return -1, nil
-	case http.StatusOK:
-		// The range was ignored and the whole file is coming: its length is
-		// the size. Not so for a range asked in the URL, whose 200 is the byte.
-		if d.RangeURL == nil && resp.ContentLength > 0 {
-			return resp.ContentLength, nil
-		}
-		return -1, nil
-	default:
-		return 0, d.classifyStatus(resp, body)
-	}
-}
-
 // probe learns the size, validator and range support by asking for the first byte.
 func (d *Downloader) probe(ctx context.Context, target string, it site.Item) (size int64, validator, vtype string, err error) {
 	resp, body, err := d.firstByte(ctx, target, it)
@@ -718,7 +694,7 @@ func (d *Downloader) probe(ctx context.Context, target string, it site.Item) (si
 			return 0, "", "", verr
 		}
 		size = it.Size
-		if _, total, perr := parseContentRange(resp.Header.Get("Content-Range")); perr == nil && total > 0 {
+		if _, _, total, perr := parseContentRange(resp.Header.Get("Content-Range")); perr == nil && total > 0 {
 			size = total
 		}
 		v, vt := pickValidator(resp, it)
@@ -727,8 +703,8 @@ func (d *Downloader) probe(ctx context.Context, target string, it site.Item) (si
 		if verr := d.validate(resp); verr != nil {
 			return 0, "", "", verr
 		}
-		_, total, perr := parseContentRange(resp.Header.Get("Content-Range"))
-		if perr != nil || total <= 0 {
+		start, end, total, perr := parseContentRange(resp.Header.Get("Content-Range"))
+		if perr != nil || start != 0 || end != 0 || len(body) != 1 || total <= 0 {
 			return 0, "", "", errNoRangeSupport
 		}
 		v, vt := pickValidator(resp, it)
@@ -770,7 +746,7 @@ func (d *Downloader) CheckAccess(ctx context.Context, it site.Item) error {
 		return err
 	}
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
-		return nil
+		return d.validate(resp)
 	}
 	return d.classifyStatus(resp, body)
 }
@@ -904,9 +880,14 @@ func (d *Downloader) fetchSegment(ctx context.Context, target string, it site.It
 				start, end-1, end-start, resp.ContentLength)
 		}
 	case resp.StatusCode == http.StatusPartialContent:
-		gotStart, _, perr := parseContentRange(resp.Header.Get("Content-Range"))
-		if perr != nil || gotStart != start {
-			return fmt.Errorf("segment %d-%d: Content-Range starts at %d", start, end-1, gotStart)
+		header := resp.Header.Get("Content-Range")
+		gotStart, gotEnd, total, perr := parseContentRange(header)
+		if perr != nil || gotStart != start || gotEnd >= end ||
+			(resp.ContentLength >= 0 && resp.ContentLength != gotEnd-gotStart+1) {
+			return fmt.Errorf("segment %d-%d: unexpected Content-Range %q", start, end-1, header)
+		}
+		if total >= 0 && total != st.TotalSize {
+			return errSourceChanged
 		}
 	case resp.StatusCode == http.StatusOK:
 		// The source changed or Range was ignored: mixing segments produces a
@@ -916,6 +897,9 @@ func (d *Downloader) fetchSegment(ctx context.Context, target string, it site.It
 		return fmt.Errorf("segment %d-%d: 416", start, end-1)
 	default:
 		return d.classifyFailure(resp)
+	}
+	if err := d.validate(resp); err != nil {
+		return err
 	}
 
 	// A decoded file (mega): every segment decodes its own range, starting

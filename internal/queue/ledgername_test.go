@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mustafaberatdemirci/siphon/internal/site"
 	"github.com/mustafaberatdemirci/siphon/internal/store"
 )
 
@@ -62,4 +63,36 @@ func TestOldJobTakesTheSitesNameFromResolution(t *testing.T) {
 	if j := h.e.Jobs()[0]; j.Name != raw {
 		t.Errorf("Name = %q, want %q", j.Name, raw)
 	}
+}
+
+func TestResolvedDomainChangeKeepsQueuedSourceIdentity(t *testing.T) {
+	f := newFakeSite(t, "a.bin")
+	h := newHarness(t, f, "", 1)
+	if _, err := h.e.Add(context.Background(), "file://a.bin", h.out); err != nil {
+		t.Fatal(err)
+	}
+	j := h.e.Jobs()[0]
+	w := h.e.workers[j.Site]
+	w.Resolver = rotatedResolver{Resolver: w.Resolver}
+	forgetItems(h.e)
+	h.start()
+	h.waitAll(StateDone, 10*time.Second)
+	h.stop()
+
+	l, err := store.Open(h.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, ok := l.Lookup(j.Dir, j.SourcePage, j.Name); !ok {
+		t.Fatal("the completed file was not recorded under the original source")
+	}
+}
+
+type rotatedResolver struct{ site.Resolver }
+
+func (r rotatedResolver) ResolveOne(ctx context.Context, source string) (site.Item, error) {
+	it, err := r.Resolver.ResolveOne(ctx, source)
+	it.SourcePage = "https://alternate.test/file"
+	return it, err
 }

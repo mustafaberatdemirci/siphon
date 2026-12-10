@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/mustafaberatdemirci/siphon/internal/dl"
 	"github.com/mustafaberatdemirci/siphon/internal/doh"
 	"github.com/mustafaberatdemirci/siphon/internal/external"
-	"github.com/mustafaberatdemirci/siphon/internal/extract"
 	"github.com/mustafaberatdemirci/siphon/internal/hook"
 	snet "github.com/mustafaberatdemirci/siphon/internal/net"
 	"github.com/mustafaberatdemirci/siphon/internal/netcheck"
@@ -452,6 +452,7 @@ func Run(ctx context.Context, opt Options, ev Events) (Summary, error) {
 		}
 	}
 
+	destinations := &dl.Destinations{}
 	for _, u := range opt.URLs {
 		sum.URLs++
 
@@ -464,15 +465,16 @@ func Run(ctx context.Context, opt Options, ev Events) (Summary, error) {
 		}
 		cfg := cfgs[idx]
 		rc := runCtx{
-			url:      u,
-			resolver: r,
-			cfg:      cfg,
-			client:   httpClient,
-			ledger:   ledger,
-			opt:      opt,
-			ev:       ev,
-			inFlight: inFlight,
-			sevenZip: sevenZip,
+			url:          u,
+			resolver:     r,
+			cfg:          cfg,
+			client:       httpClient,
+			ledger:       ledger,
+			opt:          opt,
+			ev:           ev,
+			inFlight:     inFlight,
+			sevenZip:     sevenZip,
+			destinations: destinations,
 		}
 
 		res := runURL(ctx, rc, &sum)
@@ -507,20 +509,37 @@ func Run(ctx context.Context, opt Options, ev Events) (Summary, error) {
 // ledger skips what was downloaded). The result of the last round is returned.
 func runURL(ctx context.Context, rc runCtx, sum *Summary) oneResult {
 	var (
-		res   oneResult
-		paths []string // downloaded in every round, for unpacking
+		res      oneResult
+		archives map[string]archivePart // over every round, for unpacking
 	)
 	defer func() {
 		if rc.opt.Unpack && !res.halted {
-			unpackAll(ctx, paths, rc)
+			unpackAll(ctx, archives, rc)
 		}
 	}()
+	var failures map[string]struct{}
+	if rc.opt.OnQuota != "" {
+		failures = make(map[string]struct{})
+		defer func() { sum.Failed += len(failures) }()
+	}
 	for round := 0; ; round++ {
 		res = runOne(ctx, rc)
-		paths = append(paths, res.paths...)
+		archives = nextRound(archives, res.archives)
 		sum.Items += res.count
 		sum.Done += res.done
-		sum.Failed += res.failed
+		if failures == nil {
+			sum.Failed += res.failed
+		} else {
+			// A later round must verify the same item before its earlier
+			// failure can be forgotten. Resolution may omit an item on retry.
+			for key, failed := range res.failedByItem {
+				if failed {
+					failures[key] = struct{}{}
+				} else {
+					delete(failures, key)
+				}
+			}
+		}
 		sum.Skipped += res.skipped
 		sum.Degraded += res.degraded
 		if res.count > 0 {
@@ -561,15 +580,16 @@ func afterQuotaCommand(ctx context.Context, rc runCtx, round int) bool {
 }
 
 type runCtx struct {
-	url      string
-	resolver site.Resolver
-	cfg      site.SiteConfig
-	client   *http.Client
-	ledger   *store.Ledger
-	opt      Options
-	ev       Events
-	inFlight int
-	sevenZip string // 7-Zip's program when unpacking, or ""
+	url          string
+	resolver     site.Resolver
+	cfg          site.SiteConfig
+	client       *http.Client
+	ledger       *store.Ledger
+	opt          Options
+	ev           Events
+	inFlight     int
+	sevenZip     string // 7-Zip's program when unpacking, or ""
+	destinations *dl.Destinations
 }
 
 type oneResult struct {
@@ -582,7 +602,12 @@ type oneResult struct {
 	halted     bool
 	quota      bool // the reason for halted is the quota (for the OnQuota loop)
 	resolveErr error
-	paths      []string // the files downloaded, when unpacking
+	// archives are the link's archive files and how they fared, keyed by
+	// the ledger's key, when unpacking.
+	archives map[string]archivePart
+	// In a quota run, records the result of each attempted item. An entry
+	// of false means it downloaded or the ledger verified its file.
+	failedByItem map[string]bool
 }
 
 // runOne resolves a single URL and downloads its items.
@@ -590,8 +615,8 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 	var out oneResult
 	r, ev, opt := rc.resolver, rc.ev, rc.opt
 
-	// The Worker is built per URL: the name collision map is album-scoped.
 	w := NewWorker(r, rc.cfg, rc.client, ev)
+	w.Down.Destinations = rc.destinations
 
 	g, gctx := errgroup.WithContext(ctx)
 	// At most max_concurrent files of the site at once, like the window's
@@ -603,6 +628,15 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 	}
 	g.SetLimit(limit)
 
+	var outcomeMu sync.Mutex
+	var failedByItem map[string]bool
+	if opt.OnQuota != "" {
+		failedByItem = make(map[string]bool)
+	}
+	var archives map[string]archivePart
+	if opt.Unpack {
+		archives = make(map[string]archivePart)
+	}
 	var (
 		count    int // Resolve calls from a single goroutine; no atomic needed
 		done     atomic.Int64
@@ -611,16 +645,7 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 		degrade  atomic.Int64 // item downloaded but its ledger entry couldn't be written
 		stopped  atomic.Bool
 		quotaHit atomic.Bool
-		finished = make(chan string, 1) // paths of the files downloaded, for unpacking
-		paths    []string
 	)
-	collected := make(chan struct{})
-	go func() {
-		for p := range finished {
-			paths = append(paths, p)
-		}
-		close(collected)
-	}()
 
 	// Resolve gets the group context too: when a quota or captcha stops the
 	// album, resolution must stop as well. On bunkr every item is a separate
@@ -641,12 +666,30 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 		}
 		g.Go(func() error {
 			o := w.DownloadItem(gctx, opt.OutDir, rc.ledger, it, ev)
+			if failedByItem != nil && (o.Kind == OutcomeDone || o.Kind == OutcomeSkipped || o.Kind == OutcomeFailed) {
+				key := store.Key(it.Dir, it.SourcePage, ledgerName(it))
+				outcomeMu.Lock()
+				// A duplicate may have been yielded within a round. Any
+				// verified result takes precedence over a failed attempt.
+				if failed, seen := failedByItem[key]; !seen || failed {
+					failedByItem[key] = o.Kind == OutcomeFailed
+				}
+				outcomeMu.Unlock()
+			}
+			if archives != nil {
+				if p, ok := archivePartOf(opt.OutDir, it, o); ok {
+					key := store.Key(it.Dir, it.SourcePage, ledgerName(it))
+					outcomeMu.Lock()
+					if old, seen := archives[key]; seen {
+						p = sameItem(old, p)
+					}
+					archives[key] = p
+					outcomeMu.Unlock()
+				}
+			}
 			switch o.Kind {
 			case OutcomeDone:
 				done.Add(1)
-				if opt.Unpack {
-					finished <- o.Result.Path
-				}
 				if o.Degraded {
 					degrade.Add(1)
 				}
@@ -678,8 +721,6 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 
 	// Resolve returned but downloads may still be running; wait in every case.
 	gerr := g.Wait()
-	close(finished)
-	<-collected
 
 	out.count = count
 	out.done = int(done.Load())
@@ -687,6 +728,7 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 	out.skipped = int(already.Load())
 	out.degraded = int(degrade.Load())
 	out.itemErrs = len(itemErrs)
+	out.failedByItem = failedByItem
 
 	for _, ie := range itemErrs {
 		ev.errorf("item: %v", ie)
@@ -707,37 +749,8 @@ func runOne(ctx context.Context, rc runCtx) oneResult {
 			out.resolveErr = rerr
 		}
 	}
-	out.paths = paths
+	out.archives = archives
 	return out
-}
-
-// unpackAll unpacks the archives among the files a link downloaded.
-func unpackAll(ctx context.Context, paths []string, rc runCtx) {
-	for _, a := range extract.Archives(paths) {
-		if ctx.Err() != nil {
-			return
-		}
-		name := filepath.Base(a.First)
-		dest, err := extract.Extract(ctx, a.First, extract.Options{SevenZip: rc.sevenZip, Source: rc.url})
-		switch {
-		case errors.Is(err, context.Canceled):
-			return
-		case errors.Is(err, extract.ErrNeeds7Zip):
-			rc.ev.errorf("%s wasn't unpacked: 7z, rar and archives in parts need 7-Zip installed", name)
-			continue
-		case err != nil:
-			rc.ev.errorf("could not unpack %s: %v", name, err)
-			continue
-		}
-		rc.ev.infof("unpacked %s into %s", name, dest)
-		if rc.opt.UnpackDelete {
-			for _, p := range a.Parts {
-				if err := os.Remove(p); err != nil {
-					rc.ev.errorf("could not delete %s after unpacking it: %v", p, err)
-				}
-			}
-		}
-	}
 }
 
 // sevenZipFor is 7-Zip's program as the tools are found: the "direct"

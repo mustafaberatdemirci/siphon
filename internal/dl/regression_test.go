@@ -252,3 +252,73 @@ func TestGeneratedDedupNameIsAlsoDeduped(t *testing.T) {
 		t.Fatalf("%d files created, want 3: %v", len(entries), names)
 	}
 }
+
+func TestPartialFromAnotherSourceIsNotResumed(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
+			cap := &capture{}
+			srv := rangeServer(t, `"v1"`, cap)
+			out := tempDir(t)
+			part := filepath.Join(out, "same.bin.part")
+			oldBytes := []byte("different bytes at the start")
+			if err := os.WriteFile(part, oldBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			it := testItem(srv.URL+"/data.bin", "same.bin")
+			first := it
+			first.SourcePage = "https://example.test/old"
+			st := stateFor(first)
+			st.Offset, st.TotalSize = int64(len(oldBytes)), int64(len(payload))
+			st.Validator, st.ValidatorType = `"v1"`, ValidatorETag
+			if legacy {
+				st.ItemKey = ""
+			}
+			saveState(part+".state", st, nil)
+
+			d := &Downloader{Client: srv.Client()}
+			res, err := d.Download(context.Background(), out, it)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(res.Path); err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("result has wrong content: %v", err)
+			}
+			for _, header := range cap.mu {
+				if r := header.Get("Range"); r != "" {
+					t.Errorf("requested %q using a different item's partial file", r)
+				}
+			}
+			if !legacy {
+				if got, err := os.ReadFile(part); err != nil || !bytes.Equal(got, oldBytes) {
+					t.Errorf("another item's partial file was changed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncFailurePreventsPublishingDownload(t *testing.T) {
+	syncErr := errors.New("sync failed")
+	syncFile = func(*os.File) error { return syncErr }
+	t.Cleanup(func() { syncFile = (*os.File).Sync })
+
+	for _, segments := range []int{1, 2} {
+		t.Run(fmt.Sprint(segments), func(t *testing.T) {
+			srv := newSegServer(t, 128<<10)
+			out := tempDir(t)
+			d := &Downloader{Client: srv.srv.Client(), Segments: segments, MinSegmentSize: 32 << 10}
+			it := segItem(srv, "data.bin")
+			if _, err := d.Download(context.Background(), out, it); !errors.Is(err, syncErr) {
+				t.Fatalf("Download error = %v, want sync failure", err)
+			}
+			final := filepath.Join(out, "data.bin")
+			if _, err := os.Stat(final); !os.IsNotExist(err) {
+				t.Errorf("the final file appeared despite sync failure: %v", err)
+			}
+			st := loadState(final + stateSuffix)
+			if st.Offset != 0 || segmentsDone(st.Segments) != 0 {
+				t.Errorf("the checkpoint recorded bytes that were not synced: %+v", st)
+			}
+		})
+	}
+}
