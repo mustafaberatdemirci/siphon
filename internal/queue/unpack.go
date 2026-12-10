@@ -26,7 +26,7 @@ func (e *Engine) SetUnpack(on, deleteAfter bool) {
 	e.mu.Unlock()
 }
 
-// unpackJob, under the lock: what to unpack now that j is done; ok is false
+// unpackJob, under the lock: what to unpack now that j has finished; ok is false
 // when nothing is (unpacking off, not an archive, parts still coming, or
 // unpacked already). parts are every file of the archive, first among them.
 func (e *Engine) unpackJob(j *Job) (first string, parts []string, ok bool) {
@@ -37,9 +37,13 @@ func (e *Engine) unpackJob(j *Job) (first string, parts []string, ok bool) {
 	if kind == extract.None {
 		return "", nil, false
 	}
+	if part.Set == "" && j.State == StateSkipped {
+		return "", nil, false
+	}
 	first, parts = j.Path, []string{j.Path}
 	if part.Set != "" {
 		first, parts = "", nil
+		downloaded := false
 		for _, o := range e.jobs {
 			if o.OutDir != j.OutDir || o.Dir != j.Dir {
 				continue
@@ -63,12 +67,16 @@ func (e *Engine) unpackJob(j *Job) (first string, parts []string, ok bool) {
 				continue // finished in a queue file from before paths were kept: nothing to point at
 			}
 			parts = append(parts, o.Path)
+			downloaded = downloaded || o.State == StateDone
 			if p.Number == 1 {
 				first = o.Path
 			}
 		}
 		if first == "" {
 			return "", nil, false // the first part isn't in the queue
+		}
+		if !downloaded {
+			return "", nil, false // every part was already present
 		}
 	}
 	key := filepath.Clean(first)

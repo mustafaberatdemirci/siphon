@@ -3,12 +3,14 @@ package queue
 import (
 	"context"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	snet "github.com/mustafaberatdemirci/siphon/internal/net"
+	"github.com/mustafaberatdemirci/siphon/internal/testutil"
 )
 
 // outageTransport fails the next n requests the way a network that is down
@@ -103,5 +105,28 @@ func TestNetworkOutageWhileDownloadingGivesUpEventually(t *testing.T) {
 	h.e.mu.Unlock()
 	if fails != 0 || held {
 		t.Errorf("after a finished download: %d outages counted, held=%v", fails, held)
+	}
+}
+
+func TestReopenedQueueSpendsBackoffEvenWhenResolutionSucceeds(t *testing.T) {
+	f := newFakeSite(t, "a.bin")
+	statePath := filepath.Join(testutil.TempDir(t), "queue.json")
+	before := newHarness(t, f, statePath, 1)
+	if _, err := before.e.Add(context.Background(), "file://a.bin", before.out); err != nil {
+		t.Fatal(err)
+	}
+	before.e.shutdown()
+
+	h := newHarness(t, f, statePath, 1)
+	h.e.opt.NetRetryBase = time.Millisecond
+	cutNetwork(h, 1<<30)
+	h.start()
+	defer h.stop()
+
+	id := jobByName(h.e, "a.bin").ID
+	h.waitState(id, StateFailed, 5*time.Second)
+	r := h.e.resolvers[0].(*fakeResolver)
+	if r.resolveOneCount() == 0 {
+		t.Fatal("the reopened job never resolved its link")
 	}
 }

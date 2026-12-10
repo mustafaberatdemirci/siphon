@@ -245,6 +245,7 @@ func New(opt Options) (*Engine, error) {
 		}
 		e.cfgs, e.resolvers = cfgs, resolvers
 	}
+	destinations := &dl.Destinations{}
 	for i, r := range e.resolvers {
 		cfg := e.cfgs[i]
 		ev := opt.Events
@@ -252,6 +253,7 @@ func New(opt Options) (*Engine, error) {
 		ev.Connections = e.onConnections
 		w := run.NewWorker(r, cfg, e.client, ev)
 		w.Down.Throttle = e.throttle
+		w.Down.Destinations = destinations
 		e.workers[cfg.Name] = w
 	}
 
@@ -295,19 +297,7 @@ func (e *Engine) Add(ctx context.Context, rawURL, outDir string) (int, error) {
 
 	added := 0
 	itemErrs, err := r.Resolve(ctx, rawURL, func(it site.Item) error {
-		j := &Job{
-			ID:         jobID(outDir, it.SourcePage, it.Dir, it.Filename),
-			Site:       siteName,
-			SourcePage: it.SourcePage,
-			OutDir:     outDir,
-			Dir:        it.Dir,
-			Filename:   it.Filename,
-			Name:       it.Filename,
-			Size:       it.Size,
-			Index:      it.Index,
-			State:      StateQueued,
-			AddedAt:    time.Now(),
-		}
+		j := newJob(siteName, outDir, it)
 		e.mu.Lock()
 		var snap Job
 		if existing, dup := e.byID[j.ID]; dup {
@@ -548,9 +538,6 @@ func (e *Engine) runJob(ctx context.Context, w *run.Worker, owner *Job, j Job, i
 			delete(e.netFails, live.Site)
 			delete(e.netBackoffUntil, live.Site)
 			extra = e.releaseSite(live.Site, started)
-			if first, parts, ok := e.unpackJob(live); ok {
-				unpackFirst, unpackParts = first, parts
-			}
 		case run.OutcomeSkipped:
 			live.State = StateSkipped
 			live.Done = outcome.Entry.Size
@@ -614,6 +601,11 @@ func (e *Engine) runJob(ctx context.Context, w *run.Worker, owner *Job, j Job, i
 			}
 			netCause = outcome.Err
 		}
+		if live.State.Finished() {
+			if first, parts, ok := e.unpackJob(live); ok {
+				unpackFirst, unpackParts = first, parts
+			}
+		}
 		if outcome.Kind == run.OutcomeStopped {
 			// A captcha affects THAT SITE (pixeldrain's per-file counter):
 			// don't start the site's other jobs for nothing, let other sites go on.
@@ -627,7 +619,7 @@ func (e *Engine) runJob(ctx context.Context, w *run.Worker, owner *Job, j Job, i
 	e.mu.Unlock()
 
 	if !still && wipe && j.Path != "" {
-		wipePartial(j.Path)
+		e.wipePartial(j)
 	}
 	if still {
 		e.changed(snap)
@@ -700,12 +692,11 @@ func (e *Engine) execute(ctx context.Context, w *run.Worker, owner *Job, j *Job,
 			}
 			return run.Outcome{Kind: run.OutcomeFailed, Err: err}, site.Item{}
 		}
-		// Resolution passed: the network is there, reset the backoff counter.
-		e.mu.Lock()
-		delete(e.netFails, j.Site)
-		e.mu.Unlock()
 		it = fresh
 		it.Dir, it.Index = j.Dir, j.Index
+		// A resolver can rotate to a different domain. The queued source
+		// still owns the resume state and completion ledger entry.
+		it.SourcePage = j.SourcePage
 		if j.Name == "" {
 			j.Name = fresh.Filename
 		}
@@ -727,26 +718,28 @@ func (e *Engine) execute(ctx context.Context, w *run.Worker, owner *Job, j *Job,
 		return run.Outcome{Kind: run.OutcomeBusy}, it
 	}
 
+	// Progress goes to this job, and file identity keeps the resolver's name
+	// even when the name on disk needs a collision suffix.
+	it.Tag = j.ID
+	it.LedgerName = j.Name
+
 	// The final name is decided BEFORE the download and written to the queue:
 	// that is the guarantee of continuing under the same name when the app is
 	// closed and reopened. Not for an external tool (yt-dlp, gallery-dl): it
 	// picks its own file names.
 	if !w.SelfDownloads(it) {
-		if path, err := w.Down.Plan(j.OutDir, it); err == nil {
-			j.Path = path
-			j.Filename = filepath.Base(path)
-			it.Filename = j.Filename
-			e.planned(owner, *j)
+		path, err := w.Down.Plan(j.OutDir, it)
+		if err != nil {
+			return run.Outcome{Kind: run.OutcomeFailed, Err: err}, it
 		}
+		j.Path = path
+		j.Filename = filepath.Base(path)
+		it.Filename = j.Filename
+		e.planned(owner, *j)
 	}
 	if it.Size > 0 {
 		j.Size = it.Size
 	}
-	// Progress and connection reports find the job by this.
-	it.Tag = j.ID
-	// The ledger knows the file by the site's name, as the command line does.
-	it.LedgerName = j.Name
-
 	ledger, err := e.ledgerFor(j.OutDir)
 	if err != nil {
 		return run.Outcome{Kind: run.OutcomeFailed, Err: err}, it

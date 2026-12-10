@@ -37,11 +37,25 @@ func load(path string) ([]*Job, error) {
 	if sf.Version != stateVersion {
 		return nil, fmt.Errorf("the queue file is version %d, this version expects %d", sf.Version, stateVersion)
 	}
-	// Jobs that were "running" at shutdown MUST CONTINUE where they left off:
-	// the user didn't stop them, the app closed. They are put back in the queue.
-	for _, j := range sf.Jobs {
-		if j.State == StateRunning {
+	ids := make(map[string]bool, len(sf.Jobs))
+	for i, j := range sf.Jobs {
+		if j == nil {
+			return nil, fmt.Errorf("the queue file is corrupt: job %d is null", i+1)
+		}
+		if j.ID == "" {
+			return nil, fmt.Errorf("the queue file is corrupt: job %d has no ID", i+1)
+		}
+		if ids[j.ID] {
+			return nil, fmt.Errorf("the queue file is corrupt: job %d has a duplicate ID", i+1)
+		}
+		ids[j.ID] = true
+		switch j.State {
+		case StateRunning:
+			// The app closed while the job was transferring. Queue it to resume.
 			j.State = StateQueued
+		case StateQueued, StatePaused, StateDone, StateFailed, StateSkipped, StateStopped, StateWaiting:
+		default:
+			return nil, fmt.Errorf("the queue file is corrupt: job %d has an unknown state", i+1)
 		}
 	}
 	return sf.Jobs, nil
@@ -73,11 +87,15 @@ func save(path string, jobs []*Job) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := writeSynced(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".siphon-queue-*.tmp")
+	if err != nil {
 		return err
 	}
-	return fsx.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	if err := writeSynced(tmp, data); err != nil {
+		return err
+	}
+	return fsx.Rename(tmp.Name(), path)
 }
 
 // writeSynced writes data to path and has it on the disk before it returns.
@@ -86,11 +104,7 @@ func save(path string, jobs []*Job) error {
 // rename before the data, and a cut then would leave an empty or partial
 // queue.json, the next start beginning with an empty list. One sync per
 // save is nothing next to the 500 ms between saves.
-func writeSynced(path string, data []byte, perm os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
+func writeSynced(f *os.File, data []byte) error {
 	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err

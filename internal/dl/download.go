@@ -43,8 +43,9 @@ const progressInterval = 250 * time.Millisecond
 // The suffixes the downloader writes next to the final name. They being fixed
 // matters: the file name limit has to reserve room for them (see Download).
 const (
-	partSuffix  = ".part"
-	stateSuffix = ".part.state"
+	partSuffix      = ".part"
+	stateSuffix     = ".part.state"
+	stateTempSuffix = ".part.stmp"
 )
 
 // syncFile writes a file's data through to the disk. It runs before every
@@ -70,6 +71,7 @@ const (
 
 // State is the schema of the `.part.state` file.
 type State struct {
+	ItemKey       string `json:"item_key,omitempty"`
 	Offset        int64  `json:"offset"`
 	Validator     string `json:"validator"`
 	ValidatorType string `json:"validator_type"`
@@ -99,6 +101,21 @@ type State struct {
 }
 
 func freshState() State { return State{TotalSize: -1, ItemSize: -1} }
+
+func stateFor(it site.Item) State {
+	st := freshState()
+	st.ItemKey = itemKey(it)
+	if it.Size > 0 {
+		st.ItemSize = it.Size
+	}
+	return st
+}
+
+// A legacy state without an item key is safe to try with a full-file SHA-256.
+// Otherwise its HTTP validator could describe a different resource.
+func (s State) sameItem(it site.Item) bool {
+	return s.ItemKey == itemKey(it) || (s.ItemKey == "" && it.SHA256 != "")
+}
 
 // resumable reports whether trying a Range with this state makes sense.
 // Without a validator resume is NOT attempted: if the server changed the file
@@ -148,6 +165,9 @@ type Downloader struct {
 	Client *http.Client
 	// Logf may be nil.
 	Logf func(format string, a ...any)
+	// Infof may be nil. It says what the user should know without -v: a
+	// download folder that takes no file locks.
+	Infof func(format string, a ...any)
 	// Reresolve may be nil; if nil, 403/410 is a permanent error.
 	Reresolve Reresolver
 	// Classify may be nil.
@@ -217,14 +237,11 @@ type Downloader struct {
 	// UI every 256 KB of a gigabyte file would lock up the UI.
 	Progress func(it site.Item, done, total int64)
 
-	// claimed prevents using the same name twice in the same folder within
-	// one run. Duplicate names are common in bunkr albums.
-	//
-	// Since step 6 Download is called concurrently, so it is locked. Leaving
-	// it unlocked would let two items take the same name and one overwrite
-	// the other; and being a race, only sometimes.
-	mu      sync.Mutex
-	claimed map[string]string // lowercased path -> owner (SourcePage)
+	// Destinations is shared by the batch or queue when it has several
+	// downloaders. A standalone downloader uses its own claims.
+	Destinations *Destinations
+	destinations Destinations
+	segmentsMu   sync.Mutex
 }
 
 func (d *Downloader) logf(format string, a ...any) {
@@ -233,17 +250,23 @@ func (d *Downloader) logf(format string, a ...any) {
 	}
 }
 
+func (d *Downloader) infof(format string, a ...any) {
+	if d.Infof != nil {
+		d.Infof(format, a...)
+	}
+}
+
 // SetSegments changes the connections per file while downloads may be
 // running; the ones that start next use the new value.
 func (d *Downloader) SetSegments(n int) {
-	d.mu.Lock()
+	d.segmentsMu.Lock()
 	d.Segments = n
-	d.mu.Unlock()
+	d.segmentsMu.Unlock()
 }
 
 func (d *Downloader) segmentsWanted() int {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.segmentsMu.Lock()
+	defer d.segmentsMu.Unlock()
 	return d.Segments
 }
 
@@ -373,71 +396,52 @@ type Result struct {
 // If ctx is canceled, `.part` and `.part.state` are left in a consistent
 // state and the context error is returned.
 func (d *Downloader) Download(ctx context.Context, outRoot string, it site.Item) (Result, error) {
-	// Sanitizing happens HERE, not in the caller: naming rules must live in
-	// the same place as the code that writes to disk, otherwise some caller
-	// skips it and a reserved device name or a component beyond the 255-unit
-	// limit leaks onto disk.
-	//
-	// It must happen BEFORE claim(): the keys of the name collision map must
-	// be the same as the names actually created on disk.
-	//
-	// The file name is fitted NOT into 255 but into 255 minus our own
-	// suffixes: we write `.part` and `.part.state` next to the final name and
-	// those files are subject to the same component limit. Spending 255 on
-	// the final name pushes `.part.state` to 266 units and NTFS rejects the
-	// request. A folder name has no such suffix, so it can use the full limit.
-	name := ComponentLimit(it.Filename, MaxComponentUTF16-utf16Len(stateSuffix))
-	if name == "" {
-		return Result{}, fmt.Errorf("unusable file name: %q (%s)", it.Filename, it.SourcePage)
-	}
-	it.Filename = name
-
-	// it.Dir stays as the caller gave it: Progress and Connections pass the
-	// item back, and the queue finds its job by SourcePage and Dir. Only the
-	// path on disk is sanitized (an empty result means the root).
-	dir := filepath.Join(outRoot, DirPath(it.Dir))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return Result{}, fmt.Errorf("could not create folder: %w", err)
-	}
-
-	final := filepath.Join(dir, d.claim(dir, it))
-	if err := checkProtected(final); err != nil {
+	final, claim, err := d.destination(outRoot, it)
+	if err != nil {
 		return Result{}, err
 	}
+	select {
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	case claim.busy <- struct{}{}:
+		defer func() { <-claim.busy }()
+	}
+	if err := os.MkdirAll(filepath.Dir(final), 0o755); err != nil {
+		return Result{}, fmt.Errorf("could not create folder: %w", err)
+	}
+	unlock, err := lockDestination(ctx, final)
+	if fsx.LockUnsupported(err) {
+		// Some network and FUSE mounts take no locks. Before the locks
+		// existed Siphon downloaded there; it still does, kept apart from
+		// its own downloads (claim.busy) but not from other processes.
+		if dir := filepath.Dir(final); d.claims().firstUnlocked(dir) {
+			d.infof("%s doesn't support file locks: Siphon processes using it at the same time aren't kept apart", dir)
+			d.logf("file lock in %s: %v", dir, err)
+		}
+		unlock, err = func() {}, nil
+	}
+	if err != nil {
+		return Result{}, fmt.Errorf("lock download destination: %w", err)
+	}
+	defer unlock()
 	part := final + partSuffix
 	statePath := final + stateSuffix
 
-	// If it is already complete, don't touch it. The ledger (done.jsonl) is
-	// checked before this; this is only a cheap check against downloading
-	// twice.
-	if fi, err := os.Stat(final); err == nil && !fi.IsDir() {
-		// If the size doesn't match, this is NOT the same file: a file of
-		// another album with the same name or the user's own file. Counting
-		// it as "already downloaded" would record the wrong content as a
-		// success; a permanent error, because retrying finds the same
-		// collision. When the resolver gives no size (bunkr's single files)
-		// the server is asked; it used to count any file of that name as done.
-		want := it.Size
-		if want <= 0 {
-			n, serr := d.remoteSize(ctx, it)
-			if serr != nil {
-				return Result{}, serr
-			}
-			want = n
-		}
-		if want <= 0 {
-			return Result{}, fmt.Errorf("a file with the same name already exists, and neither the site nor the server says how big this one is, so the two can't be told apart: %s; move or delete it, then retry",
-				final)
-		}
-		if fi.Size() != want {
-			return Result{}, fmt.Errorf("a file with the same name but a different size already exists: %s (%d bytes, expected %d); move or delete it, then retry",
-				final, fi.Size(), want)
-		}
-		d.logf("%s already exists, skipping", filepath.Base(final))
-		// The hash is not recomputed: the file is already in place and
-		// reading a multi-gigabyte file from the start just for the record is
-		// an unacceptable cost.
-		return Result{Path: final, Size: fi.Size()}, nil
+	if existingPartial(final) {
+		return Result{}, fmt.Errorf("the destination is part of another download: %s", final)
+	}
+	if fi, err := os.Lstat(final); err == nil {
+		return d.existingFile(ctx, final, fi, it)
+	} else if !os.IsNotExist(err) {
+		return Result{}, err
+	}
+	// Another process could have saved progress since Plan chose this path.
+	stored, err := partialOwner(final)
+	if err != nil {
+		return Result{}, err
+	}
+	if stored.ItemKey != "" && stored.ItemKey != claim.owner {
+		return Result{}, fmt.Errorf("a partial download from a different source uses this destination: %s", final)
 	}
 
 	// The segmented path comes BEFORE prepare(): the single-stream prepare
@@ -520,10 +524,8 @@ func (d *Downloader) Download(ctx context.Context, outRoot string, it site.Item)
 	// every run.
 	if last != nil {
 		if verr := last.Verify(); verr != nil {
-			_ = os.Remove(part)
-			_ = os.Remove(statePath)
-			return Result{}, fmt.Errorf("%w: %v (%s) — .part deleted, can be retried",
-				ErrIntegrity, verr, filepath.Base(final))
+			cause := fmt.Errorf("%w: %v (%s)", ErrIntegrity, verr, filepath.Base(final))
+			return Result{}, clearCorruptPartial(part, statePath, cause)
 		}
 	}
 
@@ -532,17 +534,59 @@ func (d *Downloader) Download(ctx context.Context, outRoot string, it site.Item)
 		// If a corrupt `.part` is left on disk every run repeats the same
 		// failure and the item can't be recovered without deleting it by hand.
 		// Clean up and leave it downloadable from scratch.
-		_ = os.Remove(part)
-		_ = os.Remove(statePath)
-		return Result{}, fmt.Errorf("%w: expected %s, computed %s (%s) — .part deleted, can be retried",
-			ErrSHA256Mismatch, item.SHA256, sum, filepath.Base(final))
+		cause := fmt.Errorf("%w: expected %s, computed %s (%s)", ErrSHA256Mismatch, item.SHA256, sum, filepath.Base(final))
+		return Result{}, clearCorruptPartial(part, statePath, cause)
 	}
-	if err := fsx.Rename(part, final); err != nil {
+	if err := fsx.RenameNoReplace(part, final); err != nil {
 		return Result{}, fmt.Errorf("rename: %w", err)
 	}
 	_ = os.Remove(statePath)
 	MarkDownloaded(final, it.SourcePage)
 	return Result{Path: final, Size: st.Offset, SHA256: sum}, nil
+}
+
+func (d *Downloader) existingFile(ctx context.Context, final string, fi os.FileInfo, it site.Item) (Result, error) {
+	conflict := func(reason string) (Result, error) {
+		return Result{}, fmt.Errorf("a file with the same name already exists: %s (%s); move or delete it, then retry", final, reason)
+	}
+	if !fi.Mode().IsRegular() || (it.Size > 0 && fi.Size() != it.Size) {
+		return conflict("the type or size differs")
+	}
+	var verifier site.Verifier
+	if it.SHA256 == "" {
+		if d.NewVerifier == nil {
+			return conflict("no checksum is available to verify it")
+		}
+		var err error
+		verifier, err = d.NewVerifier(it)
+		if err != nil {
+			return Result{}, err
+		}
+		if verifier == nil {
+			return conflict("no checksum is available to verify it")
+		}
+	}
+	sum, err := hashFile(ctx, final, verifier)
+	if err != nil {
+		return Result{}, err
+	}
+	if (it.SHA256 != "" && !strings.EqualFold(sum, it.SHA256)) || (verifier != nil && verifier.Verify() != nil) {
+		return conflict("the content does not match")
+	}
+	d.logf("%s already exists and verified, skipping", filepath.Base(final))
+	return Result{Path: final, Size: fi.Size(), SHA256: sum}, nil
+}
+
+// VerifySHA256 compares a previously downloaded file against a known digest.
+func VerifySHA256(ctx context.Context, path, want string) error {
+	sum, err := hashFile(ctx, path, nil)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(sum, want) {
+		return ErrSHA256Mismatch
+	}
+	return nil
 }
 
 // prepare compares the state with the `.part` file and returns a consistent
@@ -566,15 +610,10 @@ func (d *Downloader) prepare(part, statePath string, it site.Item) (State, hash.
 		if reason != "" {
 			d.logf("%s: downloading from scratch", reason)
 		}
-		if err := os.Remove(part); err != nil && !os.IsNotExist(err) {
+		if err := resetPartial(part, statePath); err != nil {
 			return State{}, nil, err
 		}
-		_ = os.Remove(statePath)
-		fresh := freshState()
-		if it.Size > 0 {
-			fresh.ItemSize = it.Size
-		}
-		return fresh, sha256.New(), nil
+		return stateFor(it), sha256.New(), nil
 	}
 
 	if len(st.Segments) > 0 {
@@ -585,6 +624,9 @@ func (d *Downloader) prepare(part, statePath string, it site.Item) (State, hash.
 	}
 	if st.Offset <= 0 {
 		return reset("")
+	}
+	if !st.sameItem(it) {
+		return reset("the partial download cannot be matched to this item")
 	}
 	// If there is a decoder and the state doesn't carry its state, resume is
 	// NOT SAFE: the decoder starts from scratch while the hash and integrity
@@ -618,6 +660,7 @@ func (d *Downloader) prepare(part, statePath string, it site.Item) (State, hash.
 	if err != nil {
 		return reset(fmt.Sprintf("could not restore the hash state: %v", err))
 	}
+	st.ItemKey = itemKey(it)
 	return st, h, nil
 }
 
@@ -777,7 +820,7 @@ func (d *Downloader) attempt(
 		}
 		st = mergeServerState(st, resp, it)
 		hasher.Reset()
-		if err := os.Remove(part); err != nil && !os.IsNotExist(err) {
+		if err := resetPartial(part, statePath); err != nil {
 			return false, st, nil, err
 		}
 		st.Offset = 0
@@ -792,13 +835,17 @@ func (d *Downloader) attempt(
 		if verr := d.validate(resp); verr != nil {
 			return false, st, nil, verr
 		}
-		start, total, perr := parseContentRange(resp.Header.Get("Content-Range"))
+		start, end, total, perr := parseContentRange(resp.Header.Get("Content-Range"))
 		if perr != nil {
 			return false, st, nil, fmt.Errorf("could not parse Content-Range: %w", perr)
 		}
 		if start != st.Offset {
 			// The server didn't start where we asked. Gluing produces a corrupt file.
 			return false, st, nil, fmt.Errorf("Content-Range starts at %d, expected %d", start, st.Offset)
+		}
+		if (resp.ContentLength >= 0 && resp.ContentLength != end-start+1) ||
+			(st.TotalSize >= 0 && total >= 0 && st.TotalSize != total) {
+			return false, st, nil, fmt.Errorf("unexpected Content-Range: %q", resp.Header.Get("Content-Range"))
 		}
 		if total >= 0 {
 			st.TotalSize = total
@@ -817,13 +864,11 @@ func (d *Downloader) attempt(
 			return true, st, nil, nil
 		}
 		d.logf("416 but offset=%d expected=%d: .part is corrupt, resetting", st.Offset, st.expectedTotal())
-		if err := os.Remove(part); err != nil && !os.IsNotExist(err) {
+		if err := resetPartial(part, statePath); err != nil {
 			return false, st, nil, err
 		}
-		_ = os.Remove(statePath)
 		hasher.Reset()
-		st = freshState()
-		st.ItemSize = it.Size
+		st = stateFor(it)
 		return false, st, nil, Retryable(errors.New("range rejected, .part reset"))
 
 	case http.StatusForbidden, http.StatusGone:
@@ -882,6 +927,13 @@ func (d *Downloader) stream(
 	ctx context.Context, part, statePath string,
 	body site.DecodedStream, st State, hasher hash.Hash, it site.Item,
 ) (bool, State, site.DecodedStream, error) {
+	if st.Offset == 0 {
+		// Establish ownership before creating the file, even if the process
+		// stops before the first body read.
+		if err := saveState(statePath, st, hasher); err != nil {
+			return false, st, body, err
+		}
+	}
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return false, st, body, err
@@ -889,6 +941,18 @@ func (d *Downloader) stream(
 	if _, err := f.Seek(st.Offset, io.SeekStart); err != nil {
 		f.Close()
 		return false, st, body, err
+	}
+	closeFile := func() error {
+		return errors.Join(syncFile(f), f.Close())
+	}
+	checkpoint := func(prior error) error {
+		if err := closeFile(); err != nil {
+			return errors.Join(prior, fmt.Errorf("sync partial download: %w", err))
+		}
+		if err := saveState(statePath, st, hasher); err != nil {
+			return errors.Join(prior, fmt.Errorf("save partial download: %w", err))
+		}
+		return prior
 	}
 
 	// The first notification goes out right away: the user must see that the
@@ -908,10 +972,7 @@ func (d *Downloader) stream(
 	for {
 		select {
 		case <-ctx.Done():
-			_ = syncFile(f)
-			f.Close()
-			saveState(statePath, st, hasher)
-			return false, st, body, ctx.Err()
+			return false, st, body, checkpoint(ctx.Err())
 		default:
 		}
 
@@ -921,16 +982,10 @@ func (d *Downloader) stream(
 			if terr := d.Throttle.Wait(ctx, n); terr != nil {
 				// Canceled while waiting: the chunk read was not written to
 				// disk, the offset didn't advance; the state is saved as is.
-				_ = syncFile(f)
-				f.Close()
-				saveState(statePath, st, hasher)
-				return false, st, body, terr
+				return false, st, body, checkpoint(terr)
 			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
-				_ = syncFile(f)
-				f.Close()
-				saveState(statePath, st, hasher)
-				return false, st, body, werr
+				return false, st, body, checkpoint(werr)
 			}
 			hasher.Write(buf[:n])
 			st.Offset += int64(n)
@@ -943,7 +998,9 @@ func (d *Downloader) stream(
 				// must never be ahead of the .part (see the package doc); the
 				// reverse is safely truncated in prepare.
 				if syncFile(f) == nil {
-					saveState(statePath, st, hasher)
+					if err := saveState(statePath, st, hasher); err != nil {
+						d.logf("could not save partial download: %v", err)
+					}
 				}
 				lastSave = time.Now()
 			}
@@ -956,19 +1013,13 @@ func (d *Downloader) stream(
 			break
 		}
 		if rerr != nil {
-			_ = syncFile(f)
-			f.Close()
-			saveState(statePath, st, hasher)
 			// A read that breaks mid-body is transient; continue from the saved offset.
-			return false, st, body, Retryable(rerr)
+			return false, st, body, checkpoint(Retryable(rerr))
 		}
 	}
 
-	syncErr := syncFile(f)
-	closeErr := f.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
-		saveState(statePath, st, hasher)
-		return false, st, body, err
+	if err := closeFile(); err != nil {
+		return false, st, body, fmt.Errorf("sync partial download: %w", err)
 	}
 	// Final notification: the last chunk may have been skipped because of the
 	// interval, and a progress bar stuck at 98% tells the user "it hung".
@@ -976,8 +1027,7 @@ func (d *Downloader) stream(
 
 	// If the expected size is known, missing data doesn't silently count as success.
 	if total := st.expectedTotal(); total >= 0 && st.Offset < total {
-		saveState(statePath, st, hasher)
-		return false, st, body, nil
+		return false, st, body, saveState(statePath, st, hasher)
 	}
 	return true, st, body, nil
 }
@@ -989,7 +1039,7 @@ func (d *Downloader) stream(
 // validator means "semantically equivalent", not "byte-for-byte identical".
 // Using it brings back exactly the corrupt-file class you're trying to close.
 func mergeServerState(prev State, resp *http.Response, it site.Item) State {
-	st := freshState()
+	st := stateFor(it)
 	st.ItemSize = prev.ItemSize
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		if n, err := strconv.ParseInt(cl, 10, 64); err == nil {
@@ -1019,49 +1069,90 @@ func pickValidator(resp *http.Response, it site.Item) (string, string) {
 
 // parseContentRange parses the "bytes 100-199/1234" form.
 // If the total is unknown ("*") it returns -1.
-func parseContentRange(v string) (start, total int64, err error) {
+func parseContentRange(v string) (start, end, total int64, err error) {
 	v = strings.TrimSpace(v)
 	if !strings.HasPrefix(v, "bytes ") {
-		return 0, -1, fmt.Errorf("unexpected format: %q", v)
+		return 0, 0, -1, fmt.Errorf("unexpected format: %q", v)
 	}
 	v = strings.TrimPrefix(v, "bytes ")
 	rangePart, totalPart, ok := strings.Cut(v, "/")
 	if !ok {
-		return 0, -1, fmt.Errorf("unexpected format: %q", v)
+		return 0, 0, -1, fmt.Errorf("unexpected format: %q", v)
 	}
-	startStr, _, ok := strings.Cut(rangePart, "-")
+	startStr, endStr, ok := strings.Cut(rangePart, "-")
 	if !ok {
-		return 0, -1, fmt.Errorf("unexpected range: %q", rangePart)
+		return 0, 0, -1, fmt.Errorf("unexpected range: %q", rangePart)
 	}
-	start, err = strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
-	if err != nil {
-		return 0, -1, err
+	start, startErr := strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
+	end, endErr := strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
+	if startErr != nil || endErr != nil || start < 0 || end < start {
+		return 0, 0, -1, fmt.Errorf("invalid range: %q", rangePart)
 	}
 	total = -1
 	if t := strings.TrimSpace(totalPart); t != "*" {
 		total, err = strconv.ParseInt(t, 10, 64)
-		if err != nil {
-			return 0, -1, err
+		if err != nil || total <= end {
+			return 0, 0, -1, fmt.Errorf("invalid range size: %q", v)
 		}
 	}
-	return start, total, nil
+	return start, end, total, nil
 }
 
 func loadState(path string) State {
-	data, err := os.ReadFile(path)
+	st, err := readStateFile(path)
 	if err != nil {
-		return freshState()
-	}
-	st := freshState()
-	if json.Unmarshal(data, &st) != nil || st.Offset < 0 {
 		return freshState()
 	}
 	return st
 }
 
+func readStateFile(path string) (State, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return State{}, err
+	}
+	st := struct {
+		State
+		Offset        *int64  `json:"offset"`
+		TotalSize     *int64  `json:"total_size"`
+		Validator     *string `json:"validator"`
+		ValidatorType *string `json:"validator_type"`
+	}{State: freshState()}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return State{}, err
+	}
+	if st.Offset == nil || *st.Offset < 0 || st.TotalSize == nil || *st.TotalSize < -1 ||
+		st.Validator == nil || st.ValidatorType == nil {
+		return State{}, errors.New("invalid partial download checkpoint")
+	}
+	st.State.Offset, st.State.TotalSize = *st.Offset, *st.TotalSize
+	st.State.Validator, st.State.ValidatorType = *st.Validator, *st.ValidatorType
+	return st.State, nil
+}
+
+// Keep the checkpoint until its partial file is gone. If deletion fails or
+// the process exits between removals, the next run can still identify the
+// remaining files. Callers wait for both removals before opening a new file.
+func resetPartial(part, statePath string) error {
+	if err := os.Remove(part); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(statePath); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func clearCorruptPartial(part, statePath string, cause error) error {
+	if err := resetPartial(part, statePath); err != nil {
+		return errors.Join(cause, fmt.Errorf("could not remove the partial download: %w", err))
+	}
+	return fmt.Errorf("%w — .part deleted, can be retried", cause)
+}
+
 // saveState writes the state atomically: a half-written state file would
 // silently mean a wrong offset on the next run.
-func saveState(path string, st State, hasher hash.Hash) {
+func saveState(path string, st State, hasher hash.Hash) error {
 	if m, ok := hasher.(encoding.BinaryMarshaler); ok {
 		if b, err := m.MarshalBinary(); err == nil {
 			st.SHA256State = b
@@ -1069,22 +1160,31 @@ func saveState(path string, st State, hasher hash.Hash) {
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
-		return
+		return err
 	}
-	tmp := stateTmpPath(path)
-	if os.WriteFile(tmp, data, 0o644) != nil {
-		return
+	dir, err := lockDirectory(path)
+	if err != nil {
+		return err
 	}
-	_ = fsx.Rename(tmp, path)
+	f, err := os.CreateTemp(dir, "checkpoint-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(data); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return fsx.Rename(f.Name(), path)
 }
 
-// stateTmpPath is the temp file name for the state's atomic write. It must
-// NOT BE LONGER than the state name: the name limit only reserves room for
-// ".part.state", and "<name>.part.state.tmp" exceeded 255 units for names at
-// the limit and silently failed to be written.
+// stateTmpPath is the legacy staging file. Reserve its name and check it
+// when handling partial files written by an older version.
 func stateTmpPath(path string) string {
 	if strings.HasSuffix(path, stateSuffix) {
-		return strings.TrimSuffix(path, stateSuffix) + ".part.stmp"
+		return strings.TrimSuffix(path, stateSuffix) + stateTempSuffix
 	}
 	return path + ".tmp"
 }
@@ -1118,59 +1218,4 @@ func restoreHasher(part string, st State) (hash.Hash, error) {
 		return nil, err
 	}
 	return h, nil
-}
-
-// claim prevents the same name in the same folder from being used by two
-// DIFFERENT items. The suffix derives from Index, so it is deterministic
-// across runs.
-//
-// Ownership is kept by item identity (SourcePage): if the SAME item asks for
-// the name a second time it gets the same name back. This is mandatory for
-// pause/resume: otherwise a resumed download would veer off to a new name
-// with a "(N)" suffix, i.e. another .part, and orphan the half file.
-func (d *Downloader) claim(dir string, it site.Item) string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.claimed == nil {
-		d.claimed = map[string]string{}
-	}
-	key := func(n string) string { return strings.ToLower(filepath.Join(dir, n)) }
-	free := func(n string) bool {
-		owner, taken := d.claimed[key(n)]
-		return !taken || (owner != "" && owner == it.SourcePage)
-	}
-
-	if free(it.Filename) {
-		d.claimed[key(it.Filename)] = it.SourcePage
-		return it.Filename
-	}
-	ext := filepath.Ext(it.Filename)
-	base := strings.TrimSuffix(it.Filename, ext)
-	for n := it.Index + 1; ; n++ {
-		alt := fmt.Sprintf("%s (%d)%s", base, n, ext)
-		if free(alt) {
-			d.claimed[key(alt)] = it.SourcePage
-			return alt
-		}
-	}
-}
-
-// Plan tells the final path Download will use BEFORE the download starts.
-//
-// The queue writes it to disk: when the app is closed and reopened, a
-// half-finished job must continue under the same name, not restart its
-// ".part" under a new name. Calling it again for the same item is safe;
-// claim remembers ownership.
-func (d *Downloader) Plan(outRoot string, it site.Item) (string, error) {
-	name := ComponentLimit(it.Filename, MaxComponentUTF16-utf16Len(stateSuffix))
-	if name == "" {
-		return "", fmt.Errorf("unusable file name: %q (%s)", it.Filename, it.SourcePage)
-	}
-	it.Filename = name
-	dir := filepath.Join(outRoot, DirPath(it.Dir))
-	final := filepath.Join(dir, d.claim(dir, it))
-	if err := checkProtected(final); err != nil {
-		return "", err
-	}
-	return final, nil
 }

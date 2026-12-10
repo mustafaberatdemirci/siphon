@@ -4,12 +4,17 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mustafaberatdemirci/siphon/internal/dl"
+	"github.com/mustafaberatdemirci/siphon/internal/store"
 )
 
 func zipOf(t *testing.T, files map[string]string) []byte {
@@ -113,7 +118,7 @@ func TestUnpackingIsOffByDefault(t *testing.T) {
 	h.stop()
 	entries, _ := os.ReadDir(filepath.Join(h.out, "Album"))
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() && e.Name() != dl.LockDirName {
 			t.Errorf("something was unpacked: %s", e.Name())
 		}
 	}
@@ -243,5 +248,64 @@ func TestArchiveInPartsUnpacksOnceTheLastPartIsDone(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if n := notes.count("Unpacking"); n != 1 {
 		t.Errorf("the set was unpacked %d times, want once: %q", n, notes.all())
+	}
+}
+
+func TestArchiveInPartsUnpacksWhenLastPartIsAlreadyPresent(t *testing.T) {
+	first, last := "Show.part1.rar", "Show.part2.rar"
+	f := newFakeSite(t, first, last)
+	h := newHarness(t, f, "", 1)
+	var notes noticeLog
+	h.e.opt.OnNotice = notes.add
+	h.e.SetUnpack(true, false)
+	ledger, err := store.Open(h.out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	path := filepath.Join("Album", last)
+	if err := os.MkdirAll(filepath.Join(h.out, "Album"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.out, path), f.files[last], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Add(store.Entry{
+		SourcePage: "file://" + last,
+		Dir:        "Album",
+		Filename:   last,
+		Path:       path,
+		Size:       int64(len(f.files[last])),
+		SHA256:     fmt.Sprintf("%x", sha256.Sum256(f.files[last])),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.e.Add(context.Background(), "album://x", h.out); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	defer h.stop()
+
+	h.waitState(jobByName(h.e, first).ID, StateDone, 5*time.Second)
+	h.waitState(jobByName(h.e, last).ID, StateSkipped, 5*time.Second)
+	notes.waitFor(t, "Unpacking "+first)
+	if hits := f.hitCount(last); hits != 0 {
+		t.Errorf("requested the part already in the ledger %d times", hits)
+	}
+}
+
+func TestAlreadyPresentArchivesAreNotUnpacked(t *testing.T) {
+	f := newFakeSite(t)
+	e := newHarness(t, f, "", 1).e
+	e.SetUnpack(true, false)
+	for _, name := range []string{"Whole.zip", "Show.part1.rar", "Show.part2.rar"} {
+		e.jobs = append(e.jobs, &Job{
+			OutDir: "out", Path: filepath.Join("out", name), State: StateSkipped,
+		})
+	}
+	for _, j := range e.jobs {
+		if _, _, ok := e.unpackJob(j); ok {
+			t.Errorf("queued extraction for an archive already present: %s", j.Path)
+		}
 	}
 }

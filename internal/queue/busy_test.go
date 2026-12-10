@@ -43,26 +43,49 @@ func anyContains(list []string, sub string) bool {
 func TestConnectionLimitLowersSiteShare(t *testing.T) {
 	f := newFakeSite(t, "a.bin", "b.bin", "c.bin", "d.bin")
 	f.connLimit = 1
-	f.delay = 150 * time.Millisecond
-	h, notices := busyHarness(t, f, 4)
+	hold := f.holdNext("a.bin")
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	h, notices := busyHarness(t, f, 1)
 	if _, err := h.e.Add(context.Background(), "album://x", h.out); err != nil {
 		t.Fatal(err)
 	}
 	h.start()
 	defer h.stop()
+	defer release()
+
+	// Keep the server's only accepted request open until every contender
+	// exhausts its retries. A short sleep in the handler lets a late request
+	// succeed under load before the queue has enough information to learn 1.
+	deadline := time.Now().Add(5 * time.Second)
+	for f.hitCount("a.bin") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the first request did not reach the server")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.e.SetMaxActive(4)
+	slot := "fake|" + strings.TrimPrefix(f.srv.URL, "http://")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		h.e.mu.Lock()
+		limit := h.e.hostLimit(slot, 4, time.Now())
+		h.e.mu.Unlock()
+		if limit == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the server's share is %d, want 1", limit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	release()
 	h.waitAll(StateDone, 20*time.Second)
 
 	for _, j := range h.e.Jobs() {
 		if h.sawState(j.ID, StateFailed) {
 			t.Errorf("%s fell into 'failed' on 503", j.Filename)
 		}
-	}
-	// Every file is on one server: that server's share is what dropped.
-	h.e.mu.Lock()
-	limit := h.e.hostLimit("fake|"+strings.TrimPrefix(f.srv.URL, "http://"), 4, time.Now())
-	h.e.mu.Unlock()
-	if limit != 1 {
-		t.Errorf("the server's share is %d, want 1", limit)
 	}
 	if n := notices(); !anyContains(n, "fewer connections") {
 		t.Errorf("the lowered share was not told: %v", n)

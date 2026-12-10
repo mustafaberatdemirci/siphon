@@ -201,10 +201,7 @@ func TestDownloadTwiceReturnsSamePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A second call on the same Downloader produces a new name because of
-	// claim(); that is correct (two different items may resolve to the same
-	// name). A new Downloader targets the same name and falls into the
-	// "already exists" branch.
+	// A new Downloader can recognize the completed file by its checksum.
 	d2 := &Downloader{Client: srv.Client()}
 	r2, err := d2.Download(context.Background(), out, it)
 	if err != nil {

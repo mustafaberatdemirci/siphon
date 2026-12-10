@@ -392,11 +392,13 @@ func TestMegaEndToEndSegmentedDetectsCorruption(t *testing.T) {
 	if outc.Kind != OutcomeFailed || !errors.Is(outc.Err, dl.ErrIntegrity) {
 		t.Fatalf("outcome %v (%v), want a failed integrity check", outc.Kind, outc.Err)
 	}
-	if entries := testutil.OwnEntries(t, out); len(entries) != 0 {
-		names := []string{}
-		for _, en := range entries {
+	var names []string
+	for _, en := range testutil.OwnEntries(t, out) {
+		if en.Name() != dl.LockDirName {
 			names = append(names, en.Name())
 		}
+	}
+	if len(names) > 0 {
 		t.Errorf("left on disk after the integrity failure: %v", names)
 	}
 }

@@ -163,6 +163,56 @@ func TestDirectLinkEndToEnd(t *testing.T) {
 	}
 }
 
+func TestBatchKeepsDistinctFilesWithSameNameAndSize(t *testing.T) {
+	body := map[string][]byte{
+		"/first/shared.bin":  []byte("first payload"),
+		"/second/shared.bin": []byte("other payload"),
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := body[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		http.ServeContent(w, r, "shared.bin", time.Time{}, bytes.NewReader(data))
+	}))
+	t.Cleanup(server.Close)
+	out := tempDir(t)
+	opt := Options{
+		URLs:   []string{server.URL + "/first/shared.bin", server.URL + "/second/shared.bin"},
+		OutDir: out,
+	}
+	sum, err := Run(context.Background(), opt, Events{})
+	if err != nil || sum.Done != 2 || sum.ExitCode() != ExitOK {
+		t.Fatalf("batch result = %+v, %v", sum, err)
+	}
+	for name, want := range map[string][]byte{
+		"shared.bin":     body["/first/shared.bin"],
+		"shared (1).bin": body["/second/shared.bin"],
+	} {
+		if got, err := os.ReadFile(filepath.Join(out, name)); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s = %q, %v, want %q", name, got, err, want)
+		}
+	}
+
+	sum, err = Run(context.Background(), opt, Events{})
+	if err != nil || sum.Skipped != 2 || sum.ExitCode() != ExitOK {
+		t.Fatalf("repeated batch result = %+v, %v", sum, err)
+	}
+
+	// The completion ledger must not accept a same-length replacement.
+	changed := filepath.Join(out, "shared.bin")
+	if err := os.WriteFile(changed, body["/second/shared.bin"], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opt.URLs = opt.URLs[:1]
+	sum, err = Run(context.Background(), opt, Events{})
+	if err != nil || sum.Skipped != 0 || sum.Failed != 1 {
+		t.Fatalf("batch with changed file = %+v, %v", sum, err)
+	}
+}
+
 // A link to a web page is refused at resolution: nothing is written, and
 // the run reports why.
 func TestDirectLinkToWebPageSavesNothing(t *testing.T) {

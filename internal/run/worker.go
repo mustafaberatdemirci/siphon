@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/mustafaberatdemirci/siphon/internal/dl"
@@ -44,6 +45,7 @@ func NewWorker(r site.Resolver, cfg site.SiteConfig, client *http.Client, ev Eve
 	down := &dl.Downloader{
 		Client:      client,
 		Logf:        ev.Debugf,
+		Infof:       ev.Infof,
 		Reresolve:   r.ResolveOne,
 		UserAgent:   cfg.UserAgent,
 		Progress:    ev.Progress,
@@ -208,19 +210,28 @@ func poolOf(cfg site.SiteConfig, rawURL string) (string, bool) {
 }
 
 func (w *Worker) downloadItem(ctx context.Context, outDir string, ledger *store.Ledger, it site.Item, ev Events, wait bool) Outcome {
-	// Already downloaded? The ledger ALONE is not TRUSTED: it is also checked
-	// that the file really is in place. If the user deleted the file, looking
-	// at the ledger and skipping would be a silent failure.
 	if ledger != nil {
 		if e, ok := ledger.Lookup(it.Dir, it.SourcePage, ledgerName(it)); ok {
-			if fi, serr := os.Stat(filepath.Join(outDir, e.Path)); serr == nil && (!fi.IsDir() || w.SelfDownloads(it)) {
+			if refresh, err := w.verifyLedgerFile(ctx, outDir, it, e); err == nil {
+				if refresh != nil {
+					// Recorded again with what was found, so the next run
+					// takes the file without reading it.
+					if lerr := ledger.Add(*refresh); lerr != nil {
+						ev.debugf("  could not update the ledger entry of %q: %v", e.Path, lerr)
+					} else {
+						e = *refresh
+					}
+				}
 				if ev.ItemSkipped != nil {
 					ev.ItemSkipped(it, e)
 				}
 				ev.debugf("[%d] %s already in the ledger, skipping", it.Index+1, e.Filename)
 				return Outcome{Kind: OutcomeSkipped, Entry: e}
+			} else if ctx.Err() != nil {
+				return Outcome{Kind: OutcomeCanceled, Err: ctx.Err()}
+			} else {
+				ev.debugf("  could not verify ledger file %q: %v", e.Path, err)
 			}
-			ev.errorf("  the ledger says %q but the file is missing, downloading again", e.Path)
 		}
 	}
 
@@ -274,14 +285,20 @@ func (w *Worker) downloadItem(ctx context.Context, outDir string, ledger *store.
 			if relErr != nil {
 				rel = filepath.Base(res.Path)
 			}
-			if lerr := ledger.Add(store.Entry{
+			entry := store.Entry{
 				SourcePage: it.SourcePage,
 				Dir:        it.Dir,
 				Filename:   ledgerName(it),
 				Path:       rel,
 				Size:       res.Size,
 				SHA256:     res.SHA256,
-			}); lerr != nil {
+			}
+			// Taken after Download returned: the Mark of the Web, which
+			// Windows counts as a write, is on the file by then.
+			if fi, serr := os.Lstat(res.Path); serr == nil && fi.Mode().IsRegular() {
+				entry.ModTime = fi.ModTime().UnixNano()
+			}
+			if lerr := ledger.Add(entry); lerr != nil {
 				ev.errorf("  %s downloaded but its ledger entry could not be written: %v", rel, lerr)
 				out.Degraded = true
 			}
@@ -309,6 +326,52 @@ func (w *Worker) downloadItem(ctx context.Context, outDir string, ledger *store.
 		}
 		return Outcome{Kind: OutcomeFailed, Err: derr}
 	}
+}
+
+// verifyLedgerFile checks that the file a ledger entry names is still the
+// one downloaded. refresh, when not nil, is the entry to record again: what
+// was verified now, so the next run needs no reading.
+//
+// Same size and modification time as recorded: taken as unchanged without
+// reading it (rsync's and make's assumption). Otherwise the file is hashed
+// against the site's hash or the recorded one. An entry with no hash at all
+// (the version before this one recorded files it found already there that
+// way) is taken on its size, as that version did.
+func (w *Worker) verifyLedgerFile(ctx context.Context, outDir string, it site.Item, e store.Entry) (refresh *store.Entry, err error) {
+	path := filepath.Join(outDir, e.Path)
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if w.SelfDownloads(it) && (fi.Mode().IsRegular() || fi.IsDir()) {
+		// External tools may report an entire gallery directory.
+		return nil, nil
+	}
+	if !fi.Mode().IsRegular() || (it.Size > 0 && fi.Size() != it.Size) || (e.Size >= 0 && fi.Size() != e.Size) {
+		return nil, errors.New("file type or size changed")
+	}
+	mtime := fi.ModTime().UnixNano()
+	// A site hash other than the recorded one means the site has another
+	// file now: that is decided by hashing, as before.
+	sameHash := it.SHA256 == "" || strings.EqualFold(it.SHA256, e.SHA256)
+	if e.ModTime != 0 && e.ModTime == mtime && sameHash {
+		return nil, nil
+	}
+	want := it.SHA256
+	if want == "" {
+		want = e.SHA256
+	}
+	if want != "" {
+		if err := dl.VerifySHA256(ctx, path, want); err != nil {
+			return nil, err
+		}
+	}
+	fresh := e
+	fresh.ModTime = mtime
+	if want != "" {
+		fresh.SHA256 = strings.ToLower(want) // the file's hash: it was just verified
+	}
+	return &fresh, nil
 }
 
 // SelfDownloads reports whether the item is downloaded by the resolver

@@ -20,6 +20,10 @@ func TestUnreadableStateFileIsKept(t *testing.T) {
 	for name, content := range map[string]string{
 		"corrupt":       `{"version":1,"jobs":[{"id":"x"`,
 		"newer version": `{"version":99,"jobs":[{"id":"x","site":"fake","state":"queued"}]}`,
+		"null job":      `{"version":1,"jobs":[null]}`,
+		"missing ID":    `{"version":1,"jobs":[{"state":"queued"}]}`,
+		"duplicate ID":  `{"version":1,"jobs":[{"id":"x","state":"queued"},{"id":"x","state":"paused"}]}`,
+		"unknown state": `{"version":1,"jobs":[{"id":"x","state":"unknown"}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			statePath := filepath.Join(testutil.TempDir(t), "queue.json")
@@ -59,6 +63,21 @@ func TestUnreadableStateFileIsKept(t *testing.T) {
 				t.Errorf("the new queue file is not a queue: %v", err)
 			}
 		})
+	}
+}
+
+func TestLoadOlderRunningJob(t *testing.T) {
+	statePath := filepath.Join(testutil.TempDir(t), "queue.json")
+	content := `{"version":1,"jobs":[{"id":"x","site":"fake","source_page":"file://x.bin","filename":"x.bin","state":"running"}]}`
+	if err := os.WriteFile(statePath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := load(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != "x" || jobs[0].State != StateQueued {
+		t.Fatalf("legacy running job did not load as queued: %+v", jobs)
 	}
 }
 

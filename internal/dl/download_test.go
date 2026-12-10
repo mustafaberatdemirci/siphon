@@ -222,12 +222,8 @@ func TestStateSavedForMaxLengthName(t *testing.T) {
 	}
 }
 
-// If a file already exists under the final name and its size DOESN'T MATCH
-// the item's, it is a different file (another album with the same name, the
-// user's own file). Counting it as "already downloaded" and returning success
-// is a silent failure; the error must be visible. If the size matches it is
-// skipped. When the resolver gives no size, the server is asked for it.
-func TestExistingFinalWithDifferentSizeIsAnError(t *testing.T) {
+// A name or a size match does not establish identity. A matching digest does.
+func TestExistingFinalRequiresMatchingContent(t *testing.T) {
 	srv := rangeServer(t, `"v1"`, nil)
 	out := tempDir(t)
 	final := filepath.Join(out, "data.bin")
@@ -248,21 +244,28 @@ func TestExistingFinalWithDifferentSizeIsAnError(t *testing.T) {
 		t.Error("the existing file was touched")
 	}
 
-	// The resolver gives no size (bunkr's single files): the server's size
-	// tells the files apart. It used to count any file there as done.
 	unknown := testItem(srv.URL+"/data.bin", "data.bin")
 	unknown.Size = -1
-	if _, err := d.Download(context.Background(), out, unknown); err == nil {
-		t.Error("an existing file of another size counted as done because the resolver gave no size")
+	different := bytes.Repeat([]byte("x"), len(payload))
+	if err := os.WriteFile(final, different, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(final); string(got) != "a different file" {
+	if _, err := d.Download(context.Background(), out, unknown); err == nil {
+		t.Error("a file of the same size was accepted without a checksum")
+	}
+	unknown.SHA256 = payloadSHA()
+	if _, err := d.Download(context.Background(), out, unknown); err == nil {
+		t.Error("a file of the same size was accepted with a different checksum")
+	}
+	if got, _ := os.ReadFile(final); !bytes.Equal(got, different) {
 		t.Error("the existing file was touched")
 	}
+
 	if err := os.WriteFile(final, payload, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if res, err := d.Download(context.Background(), out, unknown); err != nil || res.Path != final {
-		t.Errorf("an existing file of the server's size should have been skipped: %v", err)
+	if res, err := d.Download(context.Background(), out, unknown); err != nil || res.Path != final || res.SHA256 != unknown.SHA256 {
+		t.Errorf("the matching file should have been verified: %+v, %v", res, err)
 	}
 }
 
@@ -436,6 +439,7 @@ func TestRange416WhenPartIsCorruptResets(t *testing.T) {
 	st := State{
 		Offset: int64(len(payload)), Validator: `"v1"`, ValidatorType: ValidatorETag,
 		TotalSize: int64(len(payload)) + 999, // wrong total
+		ItemKey:   itemKey(testItem("", "data.bin")),
 	}
 	data, _ := json.Marshal(st)
 	if err := os.WriteFile(part+".state", data, 0o644); err != nil {
@@ -577,27 +581,29 @@ func TestPartShorterThanStateRestartsCleanly(t *testing.T) {
 
 func TestParseContentRange(t *testing.T) {
 	cases := []struct {
-		in         string
-		start, tot int64
-		wantErr    bool
+		in              string
+		start, end, tot int64
+		wantErr         bool
 	}{
-		{"bytes 100-199/1234", 100, 1234, false},
-		{"bytes 0-0/1", 0, 1, false},
-		{"bytes 500-999/*", 500, -1, false},
-		{"pages 1-2/3", 0, 0, true},
-		{"bytes broken", 0, 0, true},
-		{"", 0, 0, true},
+		{"bytes 100-199/1234", 100, 199, 1234, false},
+		{"bytes 0-0/1", 0, 0, 1, false},
+		{"bytes 500-999/*", 500, 999, -1, false},
+		{"bytes 2-1/3", 0, 0, 0, true},
+		{"bytes 1-3/3", 0, 0, 0, true},
+		{"pages 1-2/3", 0, 0, 0, true},
+		{"bytes broken", 0, 0, 0, true},
+		{"", 0, 0, 0, true},
 	}
 	for _, c := range cases {
-		s, tt, err := parseContentRange(c.in)
+		start, end, total, err := parseContentRange(c.in)
 		if c.wantErr {
 			if err == nil {
 				t.Errorf("parseContentRange(%q) expected an error", c.in)
 			}
 			continue
 		}
-		if err != nil || s != c.start || tt != c.tot {
-			t.Errorf("parseContentRange(%q) = %d,%d,%v", c.in, s, tt, err)
+		if err != nil || start != c.start || end != c.end || total != c.tot {
+			t.Errorf("parseContentRange(%q) = %d,%d,%d,%v", c.in, start, end, total, err)
 		}
 	}
 }
@@ -608,17 +614,23 @@ func TestParseContentRange(t *testing.T) {
 // back: without this, pause/resume veers off to a new name with a "(N)"
 // suffix and the half .part is orphaned.
 func TestClaimIsIdempotentForSameItem(t *testing.T) {
-	d := &Downloader{}
+	claims := &Destinations{}
+	d := &Downloader{Destinations: claims}
+	other := &Downloader{Destinations: claims}
+	out := tempDir(t)
 	a := site.Item{SourcePage: "https://s.test/f/a", Filename: "video.mp4"}
-	first := d.claim("out", a)
-	second := d.claim("out", a)
-	if first != "video.mp4" || second != first {
+	first, err := d.Plan(out, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := d.Plan(out, a)
+	if err != nil || first != filepath.Join(out, "video.mp4") || second != first {
 		t.Fatalf("different names for the same item: %q, %q", first, second)
 	}
 	// A DIFFERENT item asking for the same name must get a suffix.
 	b := site.Item{SourcePage: "https://s.test/f/b", Filename: "video.mp4", Index: 1}
-	if got := d.claim("out", b); got == "video.mp4" {
-		t.Fatalf("a different item got the same name: %q", got)
+	if got, err := other.Plan(out, b); err != nil || got != filepath.Join(out, "video (2).mp4") {
+		t.Fatalf("a different downloader's item got %q, %v", got, err)
 	}
 }
 
