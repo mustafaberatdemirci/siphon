@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -415,10 +417,15 @@ func TestGofileGuestAccountIsKeptForADay(t *testing.T) {
 	f := newFakeGofile()
 	f.addFolder("root-uuid", "AbCd12", "AbCd12", gfFile("file-uuid-1", "setup.zip", 1, 1))
 	state := testutil.TempDir(t)
+	// A Windows scanner can keep the previous staging name occupied.
+	if err := os.Mkdir(filepath.Join(state, "gofile-guest.json.tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	run := func() string {
 		t.Helper()
 		g := newGofileWith(t, f, nil)
 		g.cfg.StateDir = state
+		g.cfg.Logf = t.Logf
 		items, _, err := collect(t, g, "https://gofile.io/d/AbCd12")
 		if err != nil || len(items) != 1 {
 			t.Fatalf("%d items, %v", len(items), err)

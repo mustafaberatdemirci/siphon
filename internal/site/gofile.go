@@ -271,6 +271,9 @@ func (g *gofile) loadGuest() string {
 	}
 	data, err := os.ReadFile(p)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			g.cfg.Logln("gofile: could not read the guest account cache: %v", err)
+		}
 		return ""
 	}
 	var f gofileGuestFile
@@ -294,12 +297,21 @@ func (g *gofile) saveGuest(tok string) {
 	if err != nil || os.MkdirAll(filepath.Dir(p), 0o755) != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if os.WriteFile(tmp, data, 0o600) != nil {
+	// Each save needs its own staging path. Windows can briefly hold the
+	// old name open after a rename, so reusing it can lose the replacement.
+	tmp, err := os.CreateTemp(filepath.Dir(p), "gofile-guest-*.tmp")
+	if err != nil {
+		g.cfg.Logln("gofile: could not stage the guest account cache: %v", err)
 		return
 	}
-	if fsx.Rename(tmp, p) != nil {
-		_ = os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		g.cfg.Logln("gofile: could not write the guest account cache: %v", err)
+		return
+	}
+	if err := fsx.Rename(tmp.Name(), p); err != nil {
+		g.cfg.Logln("gofile: could not replace the guest account cache: %v", err)
 	}
 }
 
