@@ -27,7 +27,7 @@ const maxMessage = 8 << 20
 
 // Request is a message from the extension.
 type Request struct {
-	// Type is "ping" (is Siphon there) or "add".
+	// Type is "ping", "add" (a draft) or "capture" (one browser download).
 	Type string `json:"type"`
 	// Links to add. With Page set they were collected from a whole page,
 	// and only the ones a supported site recognizes are kept.
@@ -41,6 +41,7 @@ type Response struct {
 	OK      bool   `json:"ok"`
 	Error   string `json:"error,omitempty"`
 	Added   int    `json:"added"`
+	Saved   int    `json:"saved,omitempty"` // A capture acknowledged after queue persistence.
 	Version string `json:"version,omitempty"`
 }
 

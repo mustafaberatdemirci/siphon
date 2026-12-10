@@ -167,8 +167,8 @@ func (q *queueTab) defaultDir() string {
 }
 
 // pickFolder lets the user choose a folder into entry.
-func (q *queueTab) pickFolder(entry *widget.Entry) {
-	dialog.ShowFolderOpen(func(lu fyne.ListableURI, err error) {
+func (q *queueTab) pickFolder(entry *widget.Entry) *dialog.FileDialog {
+	d := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
 		if err != nil || lu == nil {
 			return
 		}
@@ -176,6 +176,8 @@ func (q *queueTab) pickFolder(entry *widget.Entry) {
 		// normalizing, "Open folder" opens Documents. Details in normalizeDir.
 		entry.SetText(normalizeDir(lu.Path()))
 	}, q.win)
+	d.Show()
+	return d
 }
 
 // askRestart offers to restart Siphon so a new language shows. Unfinished

@@ -53,6 +53,42 @@ func TestBrowserHostHandle(t *testing.T) {
 	}
 }
 
+func TestBrowserHostCaptureRequiresSavedJobs(t *testing.T) {
+	const link = "https://example.test/a.zip"
+	h := hostHandler{
+		forward: func([]string) error {
+			t.Error("capture was forwarded as a draft")
+			return nil
+		},
+		capture: func(got string) (int, error) {
+			if got != link {
+				t.Errorf("capture got %q, want %q", got, link)
+			}
+			return 1, nil
+		},
+	}
+	request := browser.Request{Type: "capture", Links: []string{link}}
+	if r := h.handle(request); !r.OK || r.Saved != 1 || r.Added != 0 {
+		t.Errorf("saved response: %+v", r)
+	}
+	for _, ret := range []struct {
+		n   int
+		err error
+	}{{0, nil}, {1, errors.New("queue save failed")}} {
+		h.capture = func(string) (int, error) { return ret.n, ret.err }
+		if r := h.handle(request); r.OK || r.Saved != 0 || r.Error == "" {
+			t.Errorf("unconfirmed response: %+v", r)
+		}
+	}
+	h.capture = func(string) (int, error) {
+		t.Error("invalid capture reached the instance")
+		return 0, nil
+	}
+	if r := h.handle(browser.Request{Type: "capture", Links: []string{"file:///a.zip"}}); r.OK || r.Error == "" {
+		t.Errorf("invalid-link response: %+v", r)
+	}
+}
+
 // The links reach the running Siphon window; with none running and no window
 // program to start, the browser is told so.
 func TestForwardLinks(t *testing.T) {

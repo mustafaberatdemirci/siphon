@@ -126,6 +126,21 @@ func TestViewModelReplaceDropsMissing(t *testing.T) {
 	}
 }
 
+func TestViewModelReplaceLoadsEachJobOnce(t *testing.T) {
+	vm := newViewModel()
+	vm.Replace([]queue.Job{
+		job("b", queue.StateDone, 10, 10),
+		job("a", queue.StatePaused, 3, 10),
+	})
+	rows := vm.Rows()
+	if len(rows) != 2 || rows[0].Job.ID != "b" || rows[1].Job.ID != "a" {
+		t.Fatalf("loaded rows: %+v", rows)
+	}
+	if _, ok := vm.TakeFinishedBatch(); ok {
+		t.Error("loading a finished job reported a new completion")
+	}
+}
+
 // The change flag: for periodic drawing, not per event.
 func TestViewModelDirtyFlag(t *testing.T) {
 	vm := newViewModel()

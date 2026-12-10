@@ -1,8 +1,8 @@
 // Siphon's browser extension: it hands links, a page's file links and
 // downloads to Siphon through its native messaging host (Siphon's command
 // line program, registered by Siphon > Settings > Browser integration).
-// Siphon opens its Add dialog with them; nothing is queued before the user
-// presses Add there. Which of a page's links are files of a supported site is
+// Siphon asks before adding anything. A browser download stays in the browser
+// until Siphon confirms that it saved the job. Which links on a page are files is
 // Siphon's call (its sites.toml), not this script's.
 "use strict";
 
@@ -129,8 +129,8 @@ api.action.onClicked.addListener((tab) => {
 //
 // A download the browser starts goes to Siphon instead when it matches the
 // rules: a file type in the list, not smaller than the size, not from an
-// excluded site. The download is paused first and canceled only once Siphon
-// took the link; if Siphon can't be reached it goes on in the browser.
+// excluded site. The download is paused first and canceled only after Siphon
+// confirms durable acceptance; a failed handoff resumes it in the browser.
 // Siphon fetches the link itself, without the browser's cookies: exclude a
 // site whose downloads need you to be signed in.
 
@@ -167,6 +167,51 @@ function wanted(item, url, s) {
   return ext !== "" && types.has(ext);
 }
 
+async function captureDownload(url) {
+  // Keep the native port open while the user confirms and Siphon saves the job.
+  const port = api.runtime.connectNative(HOST);
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      const fail = (message) => reject(new Error(message));
+      timer = setTimeout(() => fail("Siphon didn't confirm the download in time."), 120000);
+      port.onDisconnect.addListener(() => {
+        void api.runtime.lastError;
+        fail("Siphon couldn't be reached. Check its browser integration in Settings.");
+      });
+      port.onMessage.addListener((reply) => {
+        if (reply?.ok === true && Number.isSafeInteger(reply.saved) && reply.saved > 0) {
+          resolve();
+        } else {
+          fail(reply?.error || "Siphon didn't confirm that it saved the download.");
+        }
+      });
+      port.postMessage({ type: "capture", links: [url] });
+    });
+  } finally {
+    clearTimeout(timer);
+    try { port.disconnect(); } catch (_) { /* The native host may have closed first. */ }
+  }
+}
+
+// Siphon's reasons come lowercase and without a full stop, as Go errors do.
+function sentence(message) {
+  const text = String(message || "").trim();
+  if (text === "") return "Siphon didn't take the download.";
+  const first = text[0].toUpperCase() + text.slice(1);
+  return /[.!?…]$/.test(first) ? first : first + ".";
+}
+
+async function resumeBrowserDownload(id, message) {
+  let status = "The browser download resumed.";
+  try {
+    await api.downloads.resume(id);
+  } catch (_) {
+    status = "Check the download in your browser.";
+  }
+  show("!", sentence(message) + " " + status, "#dc2626");
+}
+
 api.downloads.onCreated.addListener(async (item) => {
   const s = await settings();
   const url = item.finalUrl || item.url;
@@ -174,16 +219,20 @@ api.downloads.onCreated.addListener(async (item) => {
   try {
     await api.downloads.pause(item.id);
   } catch (e) {
-    // it may not have started yet; canceling below still stops it
+    return; // Keep the download in the browser if it can't be paused.
   }
   try {
-    await send([url], { referrer: item.referrer || "" });
+    await captureDownload(url);
   } catch (e) {
-    api.downloads.resume(item.id).catch(() => {});
-    show("!", e.message + " The browser keeps the download.", "#dc2626");
+    await resumeBrowserDownload(item.id, e.message);
     return;
   }
-  await api.downloads.cancel(item.id).catch(() => {});
+  try {
+    await api.downloads.cancel(item.id);
+  } catch (_) {
+    await resumeBrowserDownload(item.id, "Siphon queued the download.");
+    return;
+  }
   await api.downloads.erase({ id: item.id }).catch(() => {});
   show("✓", "The download went to Siphon");
 });

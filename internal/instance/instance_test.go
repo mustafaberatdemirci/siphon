@@ -1,6 +1,7 @@
 package instance
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -78,6 +79,133 @@ func TestAddHandsLinksToTheInstance(t *testing.T) {
 	defer mu.Unlock()
 	if strings.Join(got, " ") != strings.Join(links, " ") {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestCaptureWaitsForSavedJobs(t *testing.T) {
+	const link = "https://example.test/a.zip"
+	dir := testutil.TempDir(t)
+	got := make(chan string, 1)
+	saved := make(chan struct{})
+	release, _ := Claim(dir, Handlers{Capture: func(ctx context.Context, link string) (int, error) {
+		got <- link
+		select {
+		case <-saved:
+			return 1, nil
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}})
+	defer release()
+	type result struct {
+		n   int
+		err error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		n, err := Capture(dir, link)
+		finished <- result{n, err}
+	}()
+	select {
+	case u := <-got:
+		if u != link {
+			t.Errorf("got %q, want %q", u, link)
+		}
+	case <-time.After(2 * time.Second):
+		close(saved)
+		t.Fatal("the capture didn't reach the instance")
+	}
+	select {
+	case r := <-finished:
+		close(saved)
+		t.Fatalf("capture returned before the save: %+v", r)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(saved)
+	select {
+	case r := <-finished:
+		if r.n != 1 || r.err != nil {
+			t.Errorf("capture result: %+v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the save was never acknowledged")
+	}
+}
+
+func TestCaptureRequiresSupportingInstance(t *testing.T) {
+	dir := testutil.TempDir(t)
+	release, _ := Claim(dir, Handlers{Add: func([]string) {
+		t.Error("capture used the draft Add handler")
+	}})
+	defer release()
+	if n, err := Capture(dir, "https://example.test/a.zip"); n != 0 || err == nil || errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Capture = %d, %v with a draft-only instance", n, err)
+	}
+}
+
+func TestCaptureCancelsWhenTheClientDisconnects(t *testing.T) {
+	dir := testutil.TempDir(t)
+	waiting := make(chan struct{})
+	canceled := make(chan error, 1)
+	release, _ := Claim(dir, Handlers{Capture: func(ctx context.Context, _ string) (int, error) {
+		close(waiting)
+		<-ctx.Done()
+		canceled <- ctx.Err()
+		return 0, ctx.Err()
+	}})
+	defer release()
+	port, token, err := readFile(filepath.Join(dir, fileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.DialTimeout("tcp", "127.0.0.1:"+port, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := fmt.Fprintf(c, "%s %s\nhttps://example.test/a.zip\n", captureRequest, token); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-waiting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the handler didn't start")
+	}
+	_ = c.Close()
+	select {
+	case err := <-canceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("capture context ended with %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the handler kept waiting after disconnect")
+	}
+}
+
+// Why a capture wasn't saved reaches the browser: the user's cancel, a failed
+// save or a timeout each say so, on one line, instead of one "didn't
+// confirm" for all of them.
+func TestCaptureReportsWhyNothingWasSaved(t *testing.T) {
+	long := strings.Repeat("ş", 400) // 800 bytes, cut on a letter boundary
+	for _, c := range []struct {
+		n    int
+		err  error
+		want string
+	}{
+		{0, errors.New("canceled in Siphon"), "canceled in Siphon"},
+		{0, errors.New("could not save the queue:\nthe disk is full\r\tnow"), "could not save the queue: the disk is full now"},
+		{0, context.DeadlineExceeded, "the download wasn't confirmed in Siphon in time"},
+		{0, fmt.Errorf("waiting: %w", context.Canceled), "Siphon closed before saving the download"},
+		{0, nil, "Siphon saved nothing from this link"},
+		{0, errors.New(long), strings.Repeat("ş", maxReasonSize/2) + "…"},
+	} {
+		dir := testutil.TempDir(t)
+		release, _ := Claim(dir, Handlers{Capture: func(context.Context, string) (int, error) { return c.n, c.err }})
+		n, err := Capture(dir, "https://example.test/a.zip")
+		release()
+		if n != 0 || err == nil || errors.Is(err, ErrNotRunning) || err.Error() != c.want {
+			t.Errorf("handler (%d, %v): Capture = %d, %v; want the error %q", c.n, c.err, n, err, c.want)
+		}
 	}
 }
 

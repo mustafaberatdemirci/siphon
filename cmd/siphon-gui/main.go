@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"os/exec"
@@ -61,6 +62,10 @@ func main() {
 		instanceDir = filepath.Dir(statePath)
 	}
 	startLinks := linkArgs(os.Args[1:])
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	captureReady := make(chan struct{})
+	captureSlot := make(chan struct{}, 1)
 	var q *queueTab // set below, before the window runs; links wait for it
 	releaseInstance, running := instance.Claim(instanceDir, instance.Handlers{
 		Show: func() {
@@ -75,6 +80,29 @@ func main() {
 					q.receiveLinks(links)
 				}
 			})
+		},
+		Capture: func(requestCtx context.Context, link string) (int, error) {
+			select {
+			case <-requestCtx.Done():
+				return 0, requestCtx.Err()
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-captureReady:
+			}
+			if q == nil {
+				return 0, errors.New("Siphon's queue couldn't start")
+			}
+			select {
+			case captureSlot <- struct{}{}:
+				defer func() { <-captureSlot }()
+			default:
+				return 0, errors.New("another browser download is waiting for Siphon")
+			}
+			captureCtx, cancelCapture := context.WithCancel(requestCtx)
+			defer cancelCapture()
+			stop := context.AfterFunc(ctx, cancelCapture)
+			defer stop()
+			return q.captureDownload(captureCtx, link)
 		},
 	})
 	if running {
@@ -144,6 +172,7 @@ func main() {
 	}
 	if err != nil {
 		// The config couldn't be loaded: open the window but say why.
+		close(captureReady)
 		w.SetContent(container.NewCenter(widget.NewLabel(T("Could not start:") + "\n" + err.Error())))
 		w.ShowAndRun()
 		return
@@ -155,7 +184,6 @@ func main() {
 	eng.SetOffHours(hoursHold(a.Preferences(), time.Now()) != "")
 	eng.SetUnpack(a.Preferences().Bool(prefUnpack), a.Preferences().Bool(prefUnpackDelete))
 
-	ctx, cancel := context.WithCancel(context.Background())
 	engineDone := make(chan struct{})
 	go func() {
 		eng.Run(ctx)
@@ -228,6 +256,7 @@ func main() {
 	w.SetMainMenu(q.mainMenu(quit))
 	w.SetContent(queueView)
 	w.SetOnDropped(q.onDropped)
+	a.Lifecycle().SetOnStarted(func() { close(captureReady) })
 	q.applyHours(time.Now()) // before the first download starts, if outside the hours
 	go q.hoursLoop()
 	go q.updateLoop()
