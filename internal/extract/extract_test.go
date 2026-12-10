@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -127,6 +128,54 @@ func TestExtractPlacesTheContent(t *testing.T) {
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, ".siphon-unpack-*")); len(left) != 0 {
 		t.Errorf("work folders left behind: %v", left)
+	}
+}
+
+func TestConcurrentExtractionsPreserveEachResult(t *testing.T) {
+	dir := testutil.TempDir(t)
+	existing := filepath.Join(dir, "same.txt")
+	if err := os.WriteFile(existing, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const count = 12
+	type result struct {
+		path, content string
+		err           error
+	}
+	results := make(chan result, count)
+	start := make(chan struct{})
+	archives := make(map[string]string, count)
+	for i := range count {
+		content := fmt.Sprintf("archive %d", i)
+		archive := filepath.Join(dir, content+".zip")
+		makeZip(t, archive, map[string]string{"same.txt": content})
+		archives[archive] = content
+	}
+	for archive, content := range archives {
+		go func() {
+			<-start
+			path, err := Extract(context.Background(), archive, Options{})
+			results <- result{path, content, err}
+		}()
+	}
+	close(start)
+	seen := map[string]bool{existing: true}
+	for range count {
+		res := <-results
+		if res.err != nil {
+			t.Errorf("%s: %v", res.content, res.err)
+			continue
+		}
+		if seen[res.path] {
+			t.Errorf("two extractions used %q", res.path)
+		}
+		seen[res.path] = true
+		if got, err := os.ReadFile(res.path); err != nil || string(got) != res.content {
+			t.Errorf("%q holds %q, want %q (read error: %v)", res.path, got, res.content, err)
+		}
+	}
+	if got := read(t, existing); got != "existing" {
+		t.Errorf("existing file was replaced with %q", got)
 	}
 }
 
