@@ -217,7 +217,7 @@ async function refresh() {
   $("summary").textContent = summary(s);
 
   const notices = $("notices");
-  notices.replaceChildren(...s.notices.slice(-5).reverse().map((n) => {
+  notices.replaceChildren(...(s.notices ?? []).slice(-5).reverse().map((n) => {
     const li = document.createElement("li");
     li.textContent = new Date(n.at).toLocaleTimeString() + "  " + n.text;
     return li;
@@ -229,7 +229,12 @@ async function refresh() {
   if (!settingsShown) {
     settingsShown = true;
     const sel = $("maxActive");
-    for (let i = 1; i <= 8; i++) sel.append(new Option(String(i), String(i)));
+    for (let i = 1; i <= s.max_active_limit; i++) sel.append(new Option(String(i), String(i)));
+    if (s.max_active > s.max_active_limit) {
+      const current = new Option(String(s.max_active), String(s.max_active));
+      current.disabled = true;
+      sel.append(current);
+    }
     sel.value = String(s.max_active);
     $("speedLimit").value = s.speed_limit > 0 ? +(s.speed_limit / 1048576).toFixed(2) : "";
   }

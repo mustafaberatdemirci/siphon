@@ -117,8 +117,13 @@ func TestNeedsAToken(t *testing.T) {
 
 func TestStateAndActions(t *testing.T) {
 	srv, eng, ts, _ := newTest(t)
-	srv.Notify("hello")
 	resp, st := do(t, ts, "GET", "/api/state", testToken, "")
+	notices, ok := st["notices"].([]any)
+	if resp.StatusCode != http.StatusOK || !ok || len(notices) != 0 || st["max_active_limit"] != float64(maxActiveLimit) {
+		t.Fatalf("initial state: %d %v", resp.StatusCode, st)
+	}
+	srv.Notify("hello")
+	resp, st = do(t, ts, "GET", "/api/state", testToken, "")
 	if resp.StatusCode != http.StatusOK || st["version"] != "v-test" || len(st["jobs"].([]any)) != 1 || len(st["notices"].([]any)) != 1 {
 		t.Fatalf("state: %d %v", resp.StatusCode, st)
 	}
@@ -185,12 +190,15 @@ func TestAdd(t *testing.T) {
 
 func TestSettings(t *testing.T) {
 	_, eng, ts, _ := newTest(t)
-	if resp, _ := do(t, ts, "POST", "/api/settings", testToken, `{"max_active":6,"speed_limit":1048576}`); resp.StatusCode != http.StatusOK || eng.maxActive != 6 || eng.speed != 1048576 {
+	if resp, _ := do(t, ts, "POST", "/api/settings", testToken, `{"max_active":16,"speed_limit":1048576}`); resp.StatusCode != http.StatusOK || eng.maxActive != 16 || eng.speed != 1048576 {
 		t.Errorf("settings: %d, %d, %d", resp.StatusCode, eng.maxActive, eng.speed)
 	}
-	for _, bad := range []string{`{"max_active":0}`, `{"max_active":99}`, `{"speed_limit":-1}`, `nope`} {
+	for _, bad := range []string{`{"max_active":0,"speed_limit":0}`, `{"max_active":99}`, `{"max_active":8,"speed_limit":-1}`, `nope`} {
 		if resp, _ := do(t, ts, "POST", "/api/settings", testToken, bad); resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("%s: %d, want 400", bad, resp.StatusCode)
+		}
+		if eng.maxActive != 16 || eng.speed != 1048576 {
+			t.Errorf("%s changed settings to %d, %d", bad, eng.maxActive, eng.speed)
 		}
 	}
 }
