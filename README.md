@@ -112,8 +112,11 @@ To build it yourself instead, see [Building](#building).
   failure, a certificate error, a connection timeout or a Cloudflare
   challenge. Blocked domains are retried later.
 - **No duplicates.** A `done.jsonl` ledger in the output folder records what
-  was downloaded, so running the same links again skips finished files. It
-  only skips a file that is still on disk.
+  was downloaded. On another run, Siphon checks a recorded file before
+  skipping it: a file with the recorded size and modification time is
+  skipped without being read, and one that changed is hashed again. For a
+  regular download, an existing file with no matching ledger entry needs a
+  matching checksum from the site to be reused.
 - **Safe file names on Windows.** Siphon handles reserved device names
   (`CON`, `NUL`, `COM1`, …), trailing dots and spaces, and the 255-character
   limit per path component. Invisible characters that reverse the display
@@ -375,9 +378,8 @@ window that is already running.
 
 ## Browser integration
 
-Links can reach Siphon from the browser in three ways. Each one opens the
-**Add links** dialog with the links, and nothing is queued before you press
-**Add**.
+Links can reach Siphon from the browser in three ways. You confirm them in
+Siphon before they are queued.
 
 - **The clipboard.** Copy a link of a supported site anywhere (a chat, a
   forum, a document) and Siphon opens the dialog with it. Only the sites
@@ -392,10 +394,11 @@ Links can reach Siphon from the browser in three ways. Each one opens the
   - **downloads**: a download the browser starts goes to Siphon instead when
     it matches the extension's rules (file types, a smallest size, sites
     never to capture; right-click the toolbar button, **Options**). The
-    browser's download is paused first and canceled only once Siphon took
-    it; when Siphon can't be reached, the browser keeps it. Siphon fetches the
-    link without the browser's cookies, so add a site whose downloads need
-    you to be signed in to the sites never captured.
+    browser pauses the download while Siphon asks where to save it. The
+    browser cancels its copy after Siphon confirms the job was saved to its
+    queue. It resumes its copy if you cancel, the handoff expires, or Siphon
+    cannot save the job. Siphon fetches the link without the browser's
+    cookies, so exclude sites whose downloads need you to be signed in.
 - **A launch with links**: `siphon-gui <link> …` hands them to the running
   window.
 
@@ -419,6 +422,9 @@ To set the extension up:
      `siphon-firefox-<version>.xpi` (signed by Mozilla), open it in Firefox
      instead: it installs for good.
 3. The extension's **Options** page has **Check the connection to Siphon**.
+
+Use the extension and the two Siphon programs from the same release for
+automatic download handoff.
 
 If Siphon isn't running, the extension starts it. **Remove** in Settings
 takes the registration away again. When the registration points at a copy
@@ -713,6 +719,7 @@ embedded copy.
 | File | Where | Purpose |
 | --- | --- | --- |
 | `<name>.part`, `<name>.part.state` | Next to the file being downloaded | Partial data and resume state; removed when the file completes. |
+| `.siphon-locks/` | Each folder receiving downloads | Small lock files shared by Siphon processes using that folder. The locks end when the download stops or the process exits. Keep the folder in place while Siphon is running. On a file system without locks (some network and FUSE mounts) Siphon says so once and downloads without them; don't point two Siphon programs at that folder at once. |
 | `done.jsonl` | Output root | Ledger of finished downloads (used to skip them next time). Like `queue.json` it holds the source links, a mega link's key included. On Linux and macOS a new one is readable by your user only; on Windows it has the download folder's permissions, so whoever can read that folder can read it. Leave it out when you share or pack the folder. |
 | `queue.json` | `%AppData%\Siphon\` (the user config folder) | The GUI's queue. It holds the source links, and a mega link includes its key. One that can't be read (damaged, or written by a newer Siphon) is kept as `queue.json.unreadable-<time>` and the queue starts empty. |
 | `siphon.log`, `siphon.log.1` | `%AppData%\Siphon\` | The window version's log: what each download did, its retries and errors. About 1 MB at most, the older half in `siphon.log.1`. Links' keys, query values (tokens, signed links) and your home folder are taken out before a line is written. |
